@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import codegraphExtension from "./.smoke-build/codegraph.js";
+import codegraphExtension, { capOutput } from "./.smoke-build/codegraph.js";
 
 const exec = (command, args, options = {}) =>
 	new Promise((resolve) => {
@@ -55,11 +55,32 @@ if (!a.content[0].text.includes("no .codegraph/ index exists") && !a.content[0].
 }
 console.log("A unindexed-passthrough OK");
 
+// Output cap: UTF-8 bytes (note included) under context-mode's 4,096 cut,
+// Chinese source included, fences closed, headers/call paths preserved.
+const big = "# Exploration: x\n\n## Call paths\na -> b\n\n```gdscript\n" +
+	Array.from({ length: 400 }, (_, i) => `\t# 中文注释行 ${i} var x_${i} = ${i}`).join("\n") +
+	"\n```\n";
+const capped = capOutput(big);
+if (new TextEncoder().encode(capped).length > 4000) fail("capOutput exceeds 4000 bytes");
+if (!capped.includes("## Call paths")) fail("capOutput lost call paths header");
+if (!capped.includes("elided") && !capped.includes("capped")) fail("capOutput missing truncation note");
+const fenceCount = capped.split("\n").filter((l) => l.startsWith("```")).length;
+if (fenceCount % 2 !== 0) fail("capOutput left an unterminated fence");
+console.log("Output cap OK");
+
 // Check commands registered
 const init = commands.get("codegraph-init") ?? fail("init not registered");
 const sync = commands.get("codegraph-sync") ?? fail("sync not registered");
 const status = commands.get("codegraph-status") ?? fail("status not registered");
 const unlock = commands.get("codegraph-unlock") ?? fail("unlock not registered");
+for (const name of ["codegraph-audit", "codegraph-callers", "codegraph-impact"]) {
+	if (!commands.get(name)) fail(`${name} not registered`);
+}
+// Explore defaults to a small --max-files (output budget) when unspecified.
+const exploreCall = execCalls.find((c) => subcommand(c) === "explore");
+if (exploreCall && !exploreCall.args.join(" ").includes("--max-files 6")) {
+	fail(`expected default --max-files 6, got: ${exploreCall.args.join(" ")}`);
+}
 console.log("Commands registration OK");
 
 // session_start: handler registered

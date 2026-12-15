@@ -78,6 +78,63 @@ Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signa
 // the model's next query without spawning a sync process on every single turn.
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 
+// Output budget: explore returns dense verbatim source; unbounded output gets
+// replaced downstream (context-mode cuts tool results over 4,096 bytes) and
+// the model then re-reads with grep/read, eating the savings. So: default to
+// fewer files, elide long source blocks (headers, symbol lists and call paths
+// survive; bodies are one read away), and hard-cap the final result in UTF-8
+// bytes — note included — under that threshold.
+const DEFAULT_MAX_FILES = 6;
+const MAX_OUTPUT_BYTES = 4_000;
+const MAX_BLOCK_LINES = 12;
+
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+
+function elideSourceBlocks(text: string): string {
+	const lines = text.split("\n");
+	const out: string[] = [];
+	let inFence = false;
+	let blockLines = 0;
+	let elided = 0;
+	for (const line of lines) {
+		if (line.startsWith("```")) {
+			if (inFence && elided > 0) out.push(`… (${elided} more lines elided)`);
+			inFence = !inFence;
+			blockLines = 0;
+			elided = 0;
+			out.push(line);
+			continue;
+		}
+		if (inFence && ++blockLines > MAX_BLOCK_LINES) {
+			elided++;
+			continue;
+		}
+		out.push(line);
+	}
+	if (inFence && elided > 0) out.push(`… (${elided} more lines elided)`);
+	return out.join("\n");
+}
+
+export function capOutput(text: string): string {
+	const originalBytes = utf8Bytes(text);
+	const elided = elideSourceBlocks(text);
+	if (utf8Bytes(elided) <= MAX_OUTPUT_BYTES) return elided;
+	const note =
+		`\n\n[codegraph output capped: ${originalBytes} bytes total, shown under ` +
+		`${MAX_OUTPUT_BYTES}. Narrow the query to specific symbols, or read the named files directly.]`;
+	const budget = MAX_OUTPUT_BYTES - utf8Bytes(note);
+	let cut = elided.slice(0, budget);
+	// Back off to a line boundary; slicing by chars then measuring bytes
+	// keeps multi-byte text safe as long as the final check passes.
+	while (utf8Bytes(cut) > budget) cut = cut.slice(0, Math.floor(cut.length * 0.9));
+	const lastNewline = cut.lastIndexOf("\n");
+	if (lastNewline > 0) cut = cut.slice(0, lastNewline);
+	// Close an unterminated code fence so the note renders outside it.
+	const fences = cut.split("\n").filter((l) => l.startsWith("```")).length;
+	if (fences % 2 === 1) cut += "\n```";
+	return cut + note;
+}
+
 // ── Session stats ─────────────────────────────────────────────────────────
 const ESC = "\x1b[";
 const DIM = `${ESC}2m`;
@@ -136,10 +193,11 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			sessionStats.calls++;
 			// Query from the index root so the tool works from any subdirectory.
 			const cwd = params.path ?? (await findIndexRoot(ctx.cwd)) ?? ctx.cwd;
-			const args = ["explore", params.query, "-p", cwd];
-			if (typeof params.maxFiles === "number" && params.maxFiles > 0) {
-				args.push("--max-files", String(Math.min(20, Math.max(1, params.maxFiles))));
-			}
+			const maxFiles =
+				typeof params.maxFiles === "number" && params.maxFiles > 0
+					? Math.min(20, Math.max(1, params.maxFiles))
+					: DEFAULT_MAX_FILES;
+			const args = ["explore", params.query, "-p", cwd, "--max-files", String(maxFiles)];
 			const result = await execCg(pi, args, {
 				signal,
 				timeout: 120_000,
@@ -158,8 +216,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			if (out) sessionStats.hits++;
 			else sessionStats.empty++;
 			return textResult(
-				out ||
-					"codegraph explore returned no results. Retry with different query terms (symbol names work best); if it stays empty, fall back to grep.",
+				out
+					? capOutput(out)
+					: "codegraph explore returned no results. Retry with different query terms (symbol names work best); if it stays empty, fall back to grep.",
 			);
 		},
 		// oh-my-pi defaults extension tools to loadMode "discoverable": the
@@ -259,6 +318,57 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			);
 		},
 	});
+
+
+	// ── /codegraph-audit, /codegraph-callers, /codegraph-impact ───────────
+	// Zero resident cost (commands are not in the prompt): Godot resource
+	// audit and precise graph queries without a second tool schema.
+	function registerCliCommand(
+		name: string,
+		description: string,
+		buildArgs: (arg: string, root: string) => string[] | null,
+		usage: string,
+	) {
+		pi.registerCommand(name, {
+			description,
+			handler: async (args, ctx) => {
+				if (!(await ensureCli(pi))) {
+					if (ctx.hasUI) ctx.ui.notify(INSTALL_HINT, "error");
+					return;
+				}
+				const root = (await findIndexRoot(ctx.cwd)) ?? ctx.cwd;
+				const cliArgs = buildArgs(args?.trim() ?? "", root);
+				if (!cliArgs) {
+					if (ctx.hasUI) ctx.ui.notify(usage, "warning");
+					return;
+				}
+				const result = await execCg(pi, cliArgs, { timeout: 120_000 });
+				pi.sendMessage(
+					{ customType: name, content: capOutput(outputOf(result)), display: true },
+					{ triggerTurn: false },
+				);
+			},
+		});
+	}
+
+	registerCliCommand(
+		"codegraph-audit",
+		"Godot resource audit: orphan resources and dangling references (codegraph audit)",
+		(arg, root) => ["audit", ...(arg ? arg.split(/\s+/) : ["--orphans", "--dangling"]), "-p", root],
+		"Usage: /codegraph-audit [--orphans] [--dangling] [--impact <path>]",
+	);
+	registerCliCommand(
+		"codegraph-callers",
+		"Who calls a symbol (codegraph callers); lower bound for untyped receivers",
+		(arg, root) => (arg ? ["callers", arg, "-p", root] : null),
+		"Usage: /codegraph-callers <symbol>",
+	);
+	registerCliCommand(
+		"codegraph-impact",
+		"Blast radius of changing a symbol (codegraph impact); lower bound for untyped receivers",
+		(arg, root) => (arg ? ["impact", arg, "-p", root] : null),
+		"Usage: /codegraph-impact <symbol>",
+	);
 
 	// ── session_start: CLI check + incremental sync ──────────────────────
 	pi.on("session_start", async (_event, ctx) => {
