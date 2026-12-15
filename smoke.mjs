@@ -121,6 +121,19 @@ const arrayHint = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ct
 if (!arrayHint?.systemPrompt?.startsWith("BASE_A\n\nBASE_B\n\n# CodeGraph — indexed")) {
 	fail(`expected merged array prompt + hint, got: ${JSON.stringify(arrayHint)}`);
 }
+// Modern hosts: hint goes into systemPromptOptions.appendSystemPrompt and
+// nothing is returned — returning a full systemPrompt would become
+// forceSystemPrompt and drop later extensions' section edits.
+const opts = { appendSystemPrompt: "OTHER" };
+const viaOpts = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
+if (viaOpts !== undefined) fail(`expected no return when systemPromptOptions present, got: ${JSON.stringify(viaOpts)}`);
+if (!opts.appendSystemPrompt.startsWith("OTHER\n\n# CodeGraph — indexed")) {
+	fail(`expected hint appended after existing appendSystemPrompt, got: ${opts.appendSystemPrompt}`);
+}
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
+if (opts.appendSystemPrompt.split("# CodeGraph — indexed").length !== 2) {
+	fail("expected no double-injection into appendSystemPrompt");
+}
 const arrayDup = await onBeforeStart({ systemPrompt: [`${arrayHint.systemPrompt}`] }, ctx(tmpTestDir));
 if (arrayDup !== undefined) fail("expected no double-injection for array-shaped prompt already holding the hint");
 // Auto-sync: the first indexed turn spawned a background sync; an immediate

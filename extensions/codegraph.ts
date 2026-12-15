@@ -396,17 +396,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// index is gone. Unindexed projects get a one-line awareness hint so the
 	// model knows the tool exists instead of defaulting to grep.
 	pi.on("before_agent_start", async (event, ctx) => {
-		// pi renders event.systemPrompt as one string; oh-my-pi passes string[]
-		// segments (rendered "\n\n"-joined downstream). Merge to one string and
-		// return a string: native on pi, re-wrapped into [string] by oh-my-pi.
-		const segments: string[] = Array.isArray(event.systemPrompt)
-			? event.systemPrompt
-			: [event.systemPrompt];
-		const prompt = segments.join("\n\n");
 		const root = await findIndexRoot(ctx.cwd);
 		// Auto-sync (fire-and-forget, throttled): index mid-session edits before
-		// the model's next query. Runs before the sentinel early-return — hosts
-		// that feed the modified prompt back still need syncing on later turns.
+		// the model's next query.
 		if (
 			root &&
 			Date.now() - lastAutoSyncAt > AUTO_SYNC_INTERVAL_MS &&
@@ -414,12 +406,30 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		) {
 			scheduleSync(pi, root);
 		}
-		// Sentinel = a hint's full first line: a bare "# CodeGraph" substring
-		// can appear in project docs included in the base prompt.
 		// Unindexed projects get no hint: zero resident cost until the user
 		// opts in with /codegraph-init. The tool description alone suffices.
-		if (!root || prompt.includes("# CodeGraph — indexed")) return;
-		return { systemPrompt: `${prompt}\n\n${INDEX_HINT.replace("$ROOT", root)}` };
+		if (!root) return;
+		// Append via systemPromptOptions, never return a full systemPrompt:
+		// returning one becomes forceSystemPrompt and silently drops every
+		// later extension's sections/appendSystemPrompt edits (load-order
+		// fragility). Mutating appendSystemPrompt composes in any order.
+		const options = event.systemPromptOptions;
+		const hint = INDEX_HINT.replace("$ROOT", root);
+		if (options && typeof options === "object") {
+			const existing = options.appendSystemPrompt ?? "";
+			if (!existing.includes("# CodeGraph — indexed")) {
+				options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
+			}
+			return;
+		}
+		// Older hosts without systemPromptOptions: fall back to returning the
+		// assembled prompt (oh-my-pi passes string[] segments).
+		const segments: string[] = Array.isArray(event.systemPrompt)
+			? event.systemPrompt
+			: [event.systemPrompt];
+		const prompt = segments.join("\n\n");
+		if (prompt.includes("# CodeGraph — indexed")) return;
+		return { systemPrompt: `${prompt}\n\n${hint}` };
 	});
 
 }
