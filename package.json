@@ -1,9 +1,15 @@
 {
-	"name": "@izhimu/pi-codegraph",
+	"name": "pi-codegraph-lean",
 	"version": "0.6.0",
-	"description": "CodeGraph support for pi and oh-my-pi — symbol source + call paths via the codegraph CLI",
+	"description": "Lean CodeGraph support for pi \u2014 codegraph_explore via the codegraph-rust CLI (GDScript/Godot)",
 	"type": "module",
-	"keywords": ["pi-package", "codegraph", "code-intelligence", "knowledge-graph", "oh-my-pi"],
+	"keywords": [
+		"pi-package",
+		"codegraph",
+		"code-intelligence",
+		"knowledge-graph",
+		"oh-my-pi"
+	],
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/izhimu/pi-codegraph.git"
@@ -24,15 +30,16 @@
 		"smoke": "tsc extensions/codegraph.ts --outDir .smoke-build --module esnext --target es2022 --moduleResolution bundler --skipLibCheck --noEmit false && node smoke.mjs"
 	},
 	"pi": {
-		"extensions": ["./extensions"],
-		"skills": ["./skills"]
+		"extensions": [
+			"./extensions"
+		]
 	},
 	"files": [
 		"extensions/",
-		"skills/",
 		"CONTEXT.md",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"
-	]
+	],
+	"private": true
 }

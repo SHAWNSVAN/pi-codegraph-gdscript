@@ -69,26 +69,26 @@ const tmpTestDir = ".smoke-tmp";
 rmSync(tmpTestDir, { recursive: true, force: true });
 mkdirSync(tmpTestDir, { recursive: true });
 
-// before_agent_start: awareness hint when unindexed, full hint when indexed
+// before_agent_start: no hint when unindexed (lean), full hint when indexed
 // (including subdirectories of an indexed root), chained prompts untouched
 const onBeforeStart = handlers.get("before_agent_start") ?? fail("before_agent_start not registered");
 // Hermetic unindexed dir under the OS temp root: this repo itself may be
 // indexed, and index detection walks parent directories.
 const bareDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-smoke-"));
 const aware = await onBeforeStart({ systemPrompt: "BASE" }, ctx(bareDir));
-if (!aware?.systemPrompt?.includes("tool available")) {
-	fail(`expected one-line awareness hint for unindexed dir, got: ${JSON.stringify(aware)}`);
+if (aware !== undefined) {
+	fail(`expected no hint for unindexed dir, got: ${JSON.stringify(aware)}`);
 }
 
 mkdirSync(`${tmpTestDir}/.codegraph`, { recursive: true });
 writeFileSync(`${tmpTestDir}/.codegraph/codegraph.db`, "dummy-db");
 const hinted = await onBeforeStart({ systemPrompt: "BASE" }, ctx(tmpTestDir));
-if (!hinted?.systemPrompt?.startsWith("BASE\n\n# CodeGraph — this project is indexed")) {
+if (!hinted?.systemPrompt?.startsWith("BASE\n\n# CodeGraph — indexed")) {
 	fail(`expected BASE + CodeGraph hint, got: ${JSON.stringify(hinted)}`);
 }
 mkdirSync(`${tmpTestDir}/sub/dir`, { recursive: true });
 const subdirHint = await onBeforeStart({ systemPrompt: "BASE" }, ctx(`${tmpTestDir}/sub/dir`));
-if (!subdirHint?.systemPrompt?.includes("this project is indexed")) {
+if (!subdirHint?.systemPrompt?.includes("# CodeGraph — indexed")) {
 	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subdirHint)}`);
 }
 const already = `${hinted.systemPrompt}`;
@@ -97,7 +97,7 @@ if (dup !== undefined) fail("expected no double-injection when hint already chai
 // oh-my-pi dispatches systemPrompt as string[] segments: the handler must
 // join them with "\n\n" (never comma-interpolate) and return a plain string.
 const arrayHint = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ctx(tmpTestDir));
-if (!arrayHint?.systemPrompt?.startsWith("BASE_A\n\nBASE_B\n\n# CodeGraph — this project is indexed")) {
+if (!arrayHint?.systemPrompt?.startsWith("BASE_A\n\nBASE_B\n\n# CodeGraph — indexed")) {
 	fail(`expected merged array prompt + hint, got: ${JSON.stringify(arrayHint)}`);
 }
 const arrayDup = await onBeforeStart({ systemPrompt: [`${arrayHint.systemPrompt}`] }, ctx(tmpTestDir));

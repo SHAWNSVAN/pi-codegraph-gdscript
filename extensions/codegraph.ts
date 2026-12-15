@@ -4,8 +4,9 @@
 // /codegraph-sync, /codegraph-status, and /codegraph-unlock commands.
 //
 // Bridges to CodeGraph by executing the CLI (see docs/adr/0001). Requires the
-// codegraph CLI on PATH: npm i -g @colbymchenry/codegraph
-// Upstream: https://github.com/colbymchenry/codegraph
+// codegraph CLI on PATH; this lean fork targets the codegraph-rust build
+// (GDScript/Godot support, no telemetry):
+// https://github.com/sunerpy/codegraph-rust
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -13,7 +14,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 const INSTALL_HINT =
-	"codegraph CLI not found on PATH. Install: npm i -g @colbymchenry/codegraph";
+	"codegraph CLI not found on PATH. Install codegraph-rust: curl -fsSL https://raw.githubusercontent.com/sunerpy/codegraph-rust/main/scripts/install.sh | sh";
 
 // Result of `codegraph version` this session — null until first check.
 let cliAvailable: boolean | null = null;
@@ -69,12 +70,9 @@ async function findIndexRoot(cwd: string): Promise<string | null> {
 // survives compaction, unlike a one-shot session-start user message.
 // Two variants keep token cost minimal: full guidance only while indexed,
 // a single awareness line otherwise.
-const INDEX_HINT = `# CodeGraph — this project is indexed (root: $ROOT)
-For ANY code investigation, MUST call \`codegraph_explore\` FIRST, before grep/read. This includes route/URL, symbol, caller, and implementation lookups. Use grep afterward only for remaining literal-text/config searches. Verbatim line-numbered source returned is safe to edit directly. Trust AST results; do not re-verify with grep.
-Before editing a shared symbol or public contract, call \`codegraph_explore\` on it to see all callers first — never blind-edit.`;
+const INDEX_HINT = `# CodeGraph — indexed (root: $ROOT)
+Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text. Returned source is verbatim, safe to edit. Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript \`var state\`) do not resolve, so grep-verify before changing a shared symbol.`;
 
-const AWARE_HINT = `# CodeGraph
-\`codegraph_explore\` tool available: symbol source + call paths in one shot. Try it first for code questions; if it reports no index, fall back to grep and suggest the user run /codegraph-init.`;
 
 // Spacing between background auto-syncs: mid-session edits are indexed before
 // the model's next query without spawning a sync process on every single turn.
@@ -117,16 +115,8 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		name: "codegraph_explore",
 		label: "CodeGraph Explore",
 		description:
-			"PRIMARY tool for ANY code investigation, including route/URL and symbol lookups — call it BEFORE grep/read. " +
-			"One query returns the relevant symbols' verbatim line-numbered source plus the call paths between them and a blast-radius summary. " +
-			"If the project is not indexed the output says so: continue with built-in tools and suggest the user run /codegraph-init.",
-		promptSnippet:
-			"codegraph_explore: route/URL lookups, symbol source + call paths in one shot from the project's CodeGraph index",
-		promptGuidelines: [
-			"For any code investigation, call codegraph_explore before grep/read, including route/URL, symbol, caller, and implementation lookups. Use grep afterward only for remaining literal-text/config searches.",
-			"Before editing a shared symbol or public contract, call codegraph_explore on it to see all callers first.",
-			"If codegraph_explore returns empty or says the project is not indexed, fall back to grep and suggest /codegraph-init. Never run codegraph init yourself.",
-		],
+			"Query the project's CodeGraph index: relevant symbols' verbatim line-numbered source plus call paths in one shot. " +
+			"If not indexed, output says so: use built-in tools and suggest /codegraph-init; never init yourself.",
 		parameters: Type.Object({
 			query: Type.String({
 				description: "Symbol names or a natural-language question about the code",
@@ -148,7 +138,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			const cwd = params.path ?? (await findIndexRoot(ctx.cwd)) ?? ctx.cwd;
 			const args = ["explore", params.query, "-p", cwd];
 			if (typeof params.maxFiles === "number" && params.maxFiles > 0) {
-				args.push("--max-files", String(params.maxFiles));
+				args.push("--max-files", String(Math.min(20, Math.max(1, params.maxFiles))));
 			}
 			const result = await execCg(pi, args, {
 				signal,
@@ -316,14 +306,10 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		}
 		// Sentinel = a hint's full first line: a bare "# CodeGraph" substring
 		// can appear in project docs included in the base prompt.
-		if (
-			prompt.includes("# CodeGraph — this project is indexed") ||
-			prompt.includes("# CodeGraph\n")
-		) {
-			return;
-		}
-		const hint = root ? INDEX_HINT.replace("$ROOT", root) : AWARE_HINT;
-		return { systemPrompt: `${prompt}\n\n${hint}` };
+		// Unindexed projects get no hint: zero resident cost until the user
+		// opts in with /codegraph-init. The tool description alone suffices.
+		if (!root || prompt.includes("# CodeGraph — indexed")) return;
+		return { systemPrompt: `${prompt}\n\n${INDEX_HINT.replace("$ROOT", root)}` };
 	});
 
 }
