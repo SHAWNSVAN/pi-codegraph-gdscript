@@ -415,21 +415,11 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		// fragility). Mutating appendSystemPrompt composes in any order.
 		const options = event.systemPromptOptions;
 		const hint = INDEX_HINT.replace("$ROOT", root);
-		if (options && typeof options === "object") {
-			const existing = options.appendSystemPrompt ?? "";
-			if (!existing.includes("# CodeGraph — indexed")) {
-				options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
-			}
-			return;
+		if (!options || typeof options !== "object") return;
+		const existing = options.appendSystemPrompt ?? "";
+		if (!existing.includes("# CodeGraph — indexed")) {
+			options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
 		}
-		// Older hosts without systemPromptOptions: fall back to returning the
-		// assembled prompt (oh-my-pi passes string[] segments).
-		const segments: string[] = Array.isArray(event.systemPrompt)
-			? event.systemPrompt
-			: [event.systemPrompt];
-		const prompt = segments.join("\n\n");
-		if (prompt.includes("# CodeGraph — indexed")) return;
-		return { systemPrompt: `${prompt}\n\n${hint}` };
 	});
 
 }

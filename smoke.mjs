@@ -103,27 +103,10 @@ if (aware !== undefined) {
 
 mkdirSync(`${tmpTestDir}/.codegraph`, { recursive: true });
 writeFileSync(`${tmpTestDir}/.codegraph/codegraph.db`, "dummy-db");
-const hinted = await onBeforeStart({ systemPrompt: "BASE" }, ctx(tmpTestDir));
-if (!hinted?.systemPrompt?.startsWith("BASE\n\n# CodeGraph — indexed")) {
-	fail(`expected BASE + CodeGraph hint, got: ${JSON.stringify(hinted)}`);
-}
-mkdirSync(`${tmpTestDir}/sub/dir`, { recursive: true });
-const subdirHint = await onBeforeStart({ systemPrompt: "BASE" }, ctx(`${tmpTestDir}/sub/dir`));
-if (!subdirHint?.systemPrompt?.includes("# CodeGraph — indexed")) {
-	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subdirHint)}`);
-}
-const already = `${hinted.systemPrompt}`;
-const dup = await onBeforeStart({ systemPrompt: already }, ctx(tmpTestDir));
-if (dup !== undefined) fail("expected no double-injection when hint already chained");
-// oh-my-pi dispatches systemPrompt as string[] segments: the handler must
-// join them with "\n\n" (never comma-interpolate) and return a plain string.
-const arrayHint = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ctx(tmpTestDir));
-if (!arrayHint?.systemPrompt?.startsWith("BASE_A\n\nBASE_B\n\n# CodeGraph — indexed")) {
-	fail(`expected merged array prompt + hint, got: ${JSON.stringify(arrayHint)}`);
-}
-// Modern hosts: hint goes into systemPromptOptions.appendSystemPrompt and
-// nothing is returned — returning a full systemPrompt would become
-// forceSystemPrompt and drop later extensions' section edits.
+// Hint goes into systemPromptOptions.appendSystemPrompt and nothing is
+// returned — returning a full systemPrompt would become forceSystemPrompt
+// and drop later extensions' section edits. Hosts without
+// systemPromptOptions (legacy Pi, oh-my-pi) get no hint: no fallback.
 const opts = { appendSystemPrompt: "OTHER" };
 const viaOpts = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
 if (viaOpts !== undefined) fail(`expected no return when systemPromptOptions present, got: ${JSON.stringify(viaOpts)}`);
@@ -134,8 +117,16 @@ await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmp
 if (opts.appendSystemPrompt.split("# CodeGraph — indexed").length !== 2) {
 	fail("expected no double-injection into appendSystemPrompt");
 }
-const arrayDup = await onBeforeStart({ systemPrompt: [`${arrayHint.systemPrompt}`] }, ctx(tmpTestDir));
-if (arrayDup !== undefined) fail("expected no double-injection for array-shaped prompt already holding the hint");
+mkdirSync(`${tmpTestDir}/sub/dir`, { recursive: true });
+const subOpts = {};
+const subdirHint = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: subOpts }, ctx(`${tmpTestDir}/sub/dir`));
+if (subdirHint !== undefined || !subOpts.appendSystemPrompt?.includes("# CodeGraph — indexed")) {
+	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subOpts)}`);
+}
+const noOpts = await onBeforeStart({ systemPrompt: "BASE" }, ctx(tmpTestDir));
+if (noOpts !== undefined) fail(`expected no fallback without systemPromptOptions, got: ${JSON.stringify(noOpts)}`);
+const arrayShape = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ctx(tmpTestDir));
+if (arrayShape !== undefined) fail(`expected no oh-my-pi fallback, got: ${JSON.stringify(arrayShape)}`);
 // Auto-sync: the first indexed turn spawned a background sync; an immediate
 // follow-up turn must be throttled (no second spawn). Needs the real CLI.
 if (cliPresent()) {

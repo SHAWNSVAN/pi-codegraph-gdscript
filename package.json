@@ -7,8 +7,7 @@
 		"pi-package",
 		"codegraph",
 		"code-intelligence",
-		"knowledge-graph",
-		"oh-my-pi"
+		"knowledge-graph"
 	],
 	"repository": {
 		"type": "git",
