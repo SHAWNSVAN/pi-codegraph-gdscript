@@ -1,52 +1,99 @@
-# pi-codegraph-lean
+# pi-codegraph-gdscript
 
-Lean fork of [izhimu/pi-codegraph](https://github.com/izhimu/pi-codegraph) for
-[pi](https://github.com/earendil-works/pi), targeting the
-[codegraph-rust](https://github.com/sunerpy/codegraph-rust) CLI — GDScript/Godot
-support, no telemetry. One tool, `codegraph_explore`: relevant symbols'
-verbatim line-numbered source plus call paths in one query.
+English | [简体中文](README.zh-CN.md)
+
+A lean fork of CodeGraph support for Pi, targeting the codegraph-rust CLI with GDScript and Godot support. It gives the agent one query tool, `codegraph_explore`, which returns relevant symbols' verbatim line-numbered source and call paths in one call.
+
+## Features
+
+- **Single query tool.** `codegraph_explore` accepts a symbol name or natural-language question and returns verbatim, line-numbered source plus call paths.
+- **Index-aware prompting.** Indexed projects receive a compact system-prompt hint each turn that directs the agent to call `codegraph_explore` before grep/read. The hint is appended without replacing other extensions' prompt additions and survives compaction. Unindexed projects receive no prompt hint.
+- **GDScript caveat only when relevant.** The extension checks the language list from `codegraph status -j`. Only GDScript indexes add the caveat that callers and blast radius are a lower bound because untyped receivers do not resolve, so shared symbols should be grep-verified. A status failure keeps the generic hint.
+- **Bounded output.** Fenced source blocks are elided after 12 lines. Output from `codegraph_explore`, `/codegraph-audit`, `/codegraph-callers`, and `/codegraph-impact` is capped to 4,000 UTF-8 bytes including the truncation note, below context-mode's 4,096-byte result cut. When output is capped, an open code fence is closed and the agent is told to narrow the query or read the named files.
+- **Slash commands.** Indexing, sync, status, lock recovery, Godot resource audit, callers, and impact are exposed as slash commands without adding another model-visible tool schema or consuming resident prompt space.
+- **Automatic sync.** For an indexed project, the extension starts a background `codegraph sync -q` at session start and at most once every 30 seconds across turns.
+- **Nearest index lookup.** The extension walks up from the current directory to the nearest ancestor containing `.codegraph/codegraph.db`. Unless `path` is passed, `codegraph_explore` and graph-query commands use that index root, so subdirectories work.
+
+## Install
+
+Install from npm:
+
+```bash
+pi install npm:@shawsvan/pi-codegraph-gdscript
+```
+
+Or install from GitHub:
+
+```bash
+pi install git:github.com/SHAWNSVAN/pi-codegraph-gdscript
+```
+
+Use one source only.
 
 ## Requirements
 
-`codegraph` (codegraph-rust build) on `PATH`:
+- Pi coding agent (`@earendil-works/pi-coding-agent`).
+- The `codegraph` CLI from codegraph-rust on `PATH`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sunerpy/codegraph-rust/main/scripts/install.sh | sh
 ```
 
-Indexing is manual and per project; for Godot, index at the project root
-(where `project.godot` lives) or the Godot resolver stays off:
+- Indexes are manual and per project. For Godot, index at the project root (where `project.godot` lives) or the Godot resolver stays off:
 
 ```bash
 cd <project-root> && codegraph init .
 ```
 
-## Install
+## Usage
 
-```bash
-pi install git:github.com/SHAWNSVAN/pi-codegraph-lean
+Inside Pi, `/codegraph-init` initializes the current directory; pass a path to target another project:
+
+```text
+/codegraph-init
+/codegraph-init path/to/project
 ```
 
-Commands: `/codegraph-init`, `/codegraph-sync`, `/codegraph-status`,
-`/codegraph-unlock`, `/codegraph-audit` (Godot orphans/dangling),
-`/codegraph-callers <symbol>`, `/codegraph-impact <symbol>` — commands cost
-zero resident prompt. Auto-sync at session start and at most once per 30s turn.
+Once the project is indexed, ask structural code questions in normal prompts. The agent calls `codegraph_explore` first:
 
-## Personal changes vs upstream
+```text
+How does the project load save data?
+```
 
-- CLI target is codegraph-rust; install hint updated.
-- Resident cost cut: skill removed, tool description trimmed, snippet and
-  guidelines dropped (the indexed-project hint carries the guidance), hint
-  shortened. Unindexed projects get no hint injection at all.
-- Indexed generic hint asks for `codegraph_explore` first. When the
-  CodeGraph index contains GDScript, it adds the caveat that callers/blast
-  radius are a lower bound (untyped receivers such as GDScript `var state` do
-  not resolve); grep-verify shared symbols.
-- `maxFiles` clamped to 1..20, defaults to 6; explore output elides long
-  source blocks and is hard-capped at 4,000 UTF-8 bytes (note included) —
-  under context-mode's 4,096-byte tool-result cut, which otherwise replaces
-  the result and forces grep/read re-checks.
+`codegraph_explore` requires `query`, accepts an optional `path` to override the project root, and accepts an optional `maxFiles` limit clamped to 1–20 (default 6). On an unindexed project, the tool passes through CodeGraph's not-initialized guidance and never runs `codegraph init` itself; use `/codegraph-init` instead.
 
-Verified on CyberHomoProto (Godot, pure GDScript): signal connect→handler
-chains resolve, audit clean at project root, untyped member calls do not
-resolve (documented limitation above).
+| Command | Purpose |
+| --- | --- |
+| `/codegraph-init [path]` | Build the CodeGraph index. |
+| `/codegraph-sync [path]` | Incrementally update the index. |
+| `/codegraph-status [path]` | Show index status plus this session's `codegraph_explore` calls, hits, empty results, and errors. |
+| `/codegraph-unlock [path]` | Release a stale CodeGraph database lock. |
+| `/codegraph-audit [args]` | Run the Godot resource audit. With no arguments, report `--orphans` and `--dangling`; `--impact <path>` is also accepted. |
+| `/codegraph-callers <symbol>` | List callers of a symbol. |
+| `/codegraph-impact <symbol>` | Show the blast radius of changing a symbol. |
+
+The lifecycle commands default to the current directory or the supplied path. `audit`, `callers`, and `impact` resolve the nearest ancestor CodeGraph index from the current directory.
+
+## Upstream and fork changes
+
+This fork is based on [izhimu/pi-codegraph](https://github.com/izhimu/pi-codegraph), a [Pi](https://github.com/earendil-works/pi) extension for CodeGraph. It retargets the bridge from the upstream `codegraph` CLI to [codegraph-rust](https://github.com/sunerpy/codegraph-rust) (GDScript/Godot support, no telemetry).
+
+- Retains `codegraph_explore`, the lifecycle commands, ancestor index lookup, session stats, and background auto-sync.
+- Removes the upstream skill, `promptSnippet`, and `promptGuidelines`. Unindexed projects receive no prompt hint; indexed projects receive one compact hint appended through `systemPromptOptions.appendSystemPrompt`.
+- Adds the GDScript caveat only when the CodeGraph index reports GDScript in `codegraph status -j` language data.
+- Adds `/codegraph-audit`, `/codegraph-callers`, and `/codegraph-impact` as zero-resident-cost slash commands.
+- Clamps `maxFiles` to 1–20, defaults it to 6, elides long source blocks, and caps explore and graph-command output to a 4,000-byte UTF-8 budget.
+
+## Development
+
+```bash
+npm ci
+npm run typecheck
+npm run smoke
+```
+
+`npm run smoke` compiles the extension and runs `smoke.mjs` against a mock Pi. CLI-backed GDScript language detection, auto-sync, and status-stat checks run when `codegraph` is on `PATH` and are skipped otherwise.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Original work © [izhimu](https://github.com/izhimu).
