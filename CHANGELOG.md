@@ -2,6 +2,15 @@
 
 All notable changes to `@izhimu/pi-codegraph` will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Index-driven GDScript hint**: the indexed system prompt now emits the
+  generic `codegraph_explore` guidance for every indexed project and appends
+  the GDScript untyped-receiver caveat only when the CodeGraph index reports
+  GDScript. Detection reads `codegraph status -j` language data; failures
+  keep the generic hint.
+
 ## [0.6.0] - 2026-12-04
 
 ### Changed

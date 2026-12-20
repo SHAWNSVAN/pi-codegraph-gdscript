@@ -38,8 +38,10 @@ zero resident prompt. Auto-sync at session start and at most once per 30s turn.
 - Resident cost cut: skill removed, tool description trimmed, snippet and
   guidelines dropped (the indexed-project hint carries the guidance), hint
   shortened. Unindexed projects get no hint injection at all.
-- Hint states callers/blast radius are a lower bound (untyped receivers such
-  as GDScript `var state` do not resolve); grep-verify shared symbols.
+- Indexed generic hint asks for `codegraph_explore` first. When the
+  CodeGraph index contains GDScript, it adds the caveat that callers/blast
+  radius are a lower bound (untyped receivers such as GDScript `var state` do
+  not resolve); grep-verify shared symbols.
 - `maxFiles` clamped to 1..20, defaults to 6; explore output elides long
   source blocks and is hard-capped at 4,000 UTF-8 bytes (note included) —
   under context-mode's 4,096-byte tool-result cut, which otherwise replaces

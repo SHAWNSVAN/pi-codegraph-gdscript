@@ -64,14 +64,31 @@ async function findIndexRoot(cwd: string): Promise<string | null> {
 	}
 }
 
-// Modeled on upstream's MCP SERVER_INSTRUCTIONS (src/mcp/server-instructions.ts):
-// lead the agent to codegraph_explore BEFORE grep/read, plus anti-patterns and staleness handling.
-// Injected into the system prompt every turn (before_agent_start): persistent presence
-// survives compaction, unlike a one-shot session-start user message.
-// Two variants keep token cost minimal: full guidance only while indexed,
-// a single awareness line otherwise.
+// Lead the agent to codegraph_explore BEFORE grep/read whenever the project is
+// indexed. Injected into the system prompt every turn (before_agent_start):
+// persistent presence survives compaction, unlike a one-shot session message.
 const INDEX_HINT = `# CodeGraph — indexed (root: $ROOT)
-Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text. Returned source is verbatim, safe to edit. Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript \`var state\`) do not resolve, so grep-verify before changing a shared symbol.`;
+Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text. Returned source is verbatim, safe to edit.`;
+
+const GDSCRIPT_CAVEAT =
+	"Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript `var state`) do not resolve, so grep-verify before changing a shared symbol.";
+
+async function indexHasGdscript(pi: ExtensionAPI, root: string): Promise<boolean> {
+	if (!(await ensureCli(pi))) return false;
+	try {
+		const result = await execCg(pi, ["status", root, "-j"], { timeout: 30_000 });
+		if (result.code !== 0) return false;
+		const status = JSON.parse(result.stdout);
+		return (
+			Array.isArray(status?.languages) &&
+			status.languages.some(
+				(language: unknown) => typeof language === "string" && language.toLowerCase() === "gdscript",
+			)
+		);
+	} catch {
+		return false;
+	}
+}
 
 
 // Spacing between background auto-syncs: mid-session edits are indexed before
@@ -414,7 +431,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		// later extension's sections/appendSystemPrompt edits (load-order
 		// fragility). Mutating appendSystemPrompt composes in any order.
 		const options = event.systemPromptOptions;
-		const hint = INDEX_HINT.replace("$ROOT", root);
+		const hint =
+			INDEX_HINT.replace("$ROOT", root) +
+			((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "");
 		if (!options || typeof options !== "object") return;
 		const existing = options.appendSystemPrompt ?? "";
 		if (!existing.includes("# CodeGraph — indexed")) {

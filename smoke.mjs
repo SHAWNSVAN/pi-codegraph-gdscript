@@ -7,7 +7,7 @@ import codegraphExtension, { capOutput } from "./.smoke-build/codegraph.js";
 
 const exec = (command, args, options = {}) =>
 	new Promise((resolve) => {
-		const proc = execFile(command, args, { timeout: options.timeout }, (err, stdout, stderr) => {
+		const proc = execFile(command, args, { timeout: options.timeout, cwd: options.cwd }, (err, stdout, stderr) => {
 			resolve({ stdout: String(stdout), stderr: String(stderr), code: err ? (err.code ?? 1) : 0, killed: Boolean(err?.killed) });
 		});
 		if (options.signal) options.signal.addEventListener("abort", () => proc.kill());
@@ -54,6 +54,21 @@ if (!a.content[0].text.includes("no .codegraph/ index exists") && !a.content[0].
 	console.log("A passthrough info:", a.content[0].text);
 }
 console.log("A unindexed-passthrough OK");
+
+// The extension module itself loads and registers from an empty directory.
+const emptyDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-empty-"));
+const extensionUrl = new URL("./.smoke-build/codegraph.js", import.meta.url).href;
+const loadProbe = `import ext from ${JSON.stringify(extensionUrl)};
+const tools = [];
+const handlers = [];
+ext({ exec: async () => ({ stdout: "", stderr: "", code: 1 }), registerTool: (t) => tools.push(t.name), registerCommand: () => {}, on: (e) => handlers.push(e), sendMessage: () => {} });
+if (!tools.includes("codegraph_explore") || !handlers.includes("before_agent_start")) process.exit(2);`;
+const loadResult = await exec(process.execPath, ["--input-type=module", "-e", loadProbe], {
+	timeout: 30_000,
+	cwd: emptyDir,
+});
+if (loadResult.code !== 0) fail(`extension failed to load from empty dir: ${loadResult.stderr || loadResult.stdout}`);
+console.log("Empty-directory load OK");
 
 // Output cap: UTF-8 bytes (note included) under context-mode's 4,096 cut,
 // Chinese source included, fences closed, headers/call paths preserved.
@@ -113,6 +128,12 @@ if (viaOpts !== undefined) fail(`expected no return when systemPromptOptions pre
 if (!opts.appendSystemPrompt.startsWith("OTHER\n\n# CodeGraph — indexed")) {
 	fail(`expected hint appended after existing appendSystemPrompt, got: ${opts.appendSystemPrompt}`);
 }
+if (!opts.appendSystemPrompt.includes("codegraph_explore")) {
+	fail(`expected generic explore hint, got: ${opts.appendSystemPrompt}`);
+}
+if (opts.appendSystemPrompt.includes("untyped receivers")) {
+	fail(`expected no GDScript caveat when detection fails, got: ${opts.appendSystemPrompt}`);
+}
 await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
 if (opts.appendSystemPrompt.split("# CodeGraph — indexed").length !== 2) {
 	fail("expected no double-injection into appendSystemPrompt");
@@ -127,6 +148,41 @@ const noOpts = await onBeforeStart({ systemPrompt: "BASE" }, ctx(tmpTestDir));
 if (noOpts !== undefined) fail(`expected no fallback without systemPromptOptions, got: ${JSON.stringify(noOpts)}`);
 const arrayShape = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ctx(tmpTestDir));
 if (arrayShape !== undefined) fail(`expected no oh-my-pi fallback, got: ${JSON.stringify(arrayShape)}`);
+// GDScript caveat comes from the CodeGraph index's language data: present for
+// an indexed GDScript project, absent for an indexed non-GDScript project.
+if (cliPresent()) {
+	const initProject = async (prefix, file, content) => {
+		const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+		writeFileSync(path.join(dir, file), content);
+		const result =
+			process.platform === "win32"
+				? await exec("cmd.exe", ["/d", "/s", "/c", "codegraph", "init", dir], { timeout: 120_000 })
+				: await exec("codegraph", ["init", dir], { timeout: 120_000 });
+		if (result.code !== 0) fail(`codegraph init failed for ${prefix}: ${result.stdout}${result.stderr}`);
+		return dir;
+	};
+	const gdDir = await initProject("pi-codegraph-gd-", "main.gd", "extends Node\nvar state\nfunc _ready():\n\tpass\n");
+	const gdOpts = {};
+	await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: gdOpts }, ctx(gdDir));
+	const gdHint = gdOpts.appendSystemPrompt ?? "";
+	if (!gdHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for GDScript project, got: ${gdHint}`);
+	if (!gdHint.includes("GDScript `var state`") || !gdHint.includes("grep-verify")) {
+		fail(`expected GDScript caveat for GDScript index, got: ${gdHint}`);
+	}
+	const pyDir = await initProject("pi-codegraph-py-", "main.py", "def foo():\n    pass\n");
+	const pyOpts = {};
+	await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: pyOpts }, ctx(pyDir));
+	const pyHint = pyOpts.appendSystemPrompt ?? "";
+	if (!pyHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for Python project, got: ${pyHint}`);
+	if (pyHint.includes("untyped receivers") || pyHint.includes("Callers/blast radius are a lower bound")) {
+		fail(`expected no GDScript caveat for non-GDScript index, got: ${pyHint}`);
+	}
+	rmSync(gdDir, { recursive: true, force: true });
+	rmSync(pyDir, { recursive: true, force: true });
+	console.log("GDScript hint detection OK");
+} else {
+	console.log("GDScript hint detection skipped: codegraph CLI not on PATH");
+}
 // Auto-sync: the first indexed turn spawned a background sync; an immediate
 // follow-up turn must be throttled (no second spawn). Needs the real CLI.
 if (cliPresent()) {
@@ -156,7 +212,11 @@ if (cliPresent()) {
 } else {
 	console.log("status stats check skipped: codegraph CLI not on PATH");
 }
+const emptyExplore = await explore.execute("1", { query: "anything" }, undefined, undefined, ctx(emptyDir));
+if (!emptyExplore?.content?.[0]?.text?.trim()) fail("expected non-empty explore result in empty directory");
+console.log("Empty-directory explore OK");
 rmSync(bareDir, { recursive: true, force: true });
+rmSync(emptyDir, { recursive: true, force: true });
 console.log("before_agent_start hint OK");
 
 const mockCtx = (cwd) => ({
