@@ -83,6 +83,30 @@ const fenceCount = capped.split("\n").filter((l) => l.startsWith("```")).length;
 if (fenceCount % 2 !== 0) fail("capOutput left an unterminated fence");
 console.log("Output cap OK");
 
+// Hard-cap regression: odd fences are closed within the exact byte budget,
+// multi-byte code points stay intact, ASCII keeps the expected content, and
+// text under budget passes through unchanged.
+const longLine = "x".repeat(600);
+const oddInput =
+	"# Exploration: long\n\n```gdscript\n" +
+	Array.from({ length: 30 }, (_, i) => `${i} ${longLine}`).join("\n") +
+	"\n```\n";
+const cappedOdd = capOutput(oddInput);
+if (new TextEncoder().encode(cappedOdd).length > 4000) fail("odd-fence cap exceeds 4000 bytes");
+if (!cappedOdd.includes("[codegraph output capped:")) fail("odd-fence cap missing cap note");
+if (cappedOdd.split("\n").filter((l) => l.startsWith("```")).length % 2 !== 0) {
+	fail("odd-fence cap left an unterminated fence");
+}
+const wide = capOutput("中😀".repeat(2000));
+if (new TextEncoder().encode(wide).length > 4000) fail("multi-byte cap exceeds 4000 bytes");
+if (wide.includes("\uFFFD")) fail("multi-byte cap introduced replacement characters");
+const ascii = capOutput("z".repeat(5000));
+const asciiBytes = new TextEncoder().encode(ascii).length;
+if (asciiBytes > 4000 || asciiBytes < 3900) fail(`unexpected ASCII cap size: ${asciiBytes}`);
+const small = "# H\n\n```gdscript\nvar x = 1\n```\n";
+if (capOutput(small) !== small) fail("capOutput changed text under budget");
+console.log("Output cap regressions OK");
+
 // Check commands registered
 const init = commands.get("codegraph-init") ?? fail("init not registered");
 const sync = commands.get("codegraph-sync") ?? fail("sync not registered");
@@ -304,6 +328,156 @@ const cacheResult = await exec(process.execPath, ["--input-type=module", "-e", c
 });
 if (cacheResult.code !== 0) fail(`language status cache check failed: ${cacheResult.stderr || cacheResult.stdout}`);
 console.log(cacheResult.stdout.trim());
+
+// Ancestor root cache: repeated turns reuse the resolved root, new/removed
+// .codegraph/codegraph.db and cwd changes invalidate it immediately.
+const rootCacheProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const base = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-rootcache-"));
+const root = path.join(base, "project");
+const nested = path.join(root, "sub", "dir");
+mkdirSync(nested, { recursive: true });
+const putDb = (dir, value = "db") => {
+	mkdirSync(path.join(dir, ".codegraph"), { recursive: true });
+	writeFileSync(path.join(dir, ".codegraph", "codegraph.db"), value);
+};
+const dropDb = (dir) => rmSync(path.join(dir, ".codegraph"), { recursive: true, force: true });
+putDb(root);
+const handlers = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const sub = process.platform === "win32" ? args[4] : args[0];
+		if (sub === "version") return { stdout: "", stderr: "", code: 0 };
+		if (sub === "status") return { stdout: JSON.stringify({ languages: ["python"] }), stderr: "", code: 0 };
+		if (sub === "sync" || sub === "init") return { stdout: "ok", stderr: "", code: 0 };
+		return { stdout: "", stderr: "unexpected " + sub, code: 1 };
+	},
+	registerTool() {},
+	registerCommand() {},
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(pi);
+const onBefore = handlers.get("before_agent_start");
+const hintRoot = async (cwd) => {
+	const opts = {};
+	await onBefore(
+		{ systemPrompt: "BASE", systemPromptOptions: opts },
+		{ cwd, hasUI: false, ui: { notify() {}, setStatus() {} } },
+	);
+	const text = opts.appendSystemPrompt ?? "";
+	if (!text) return null;
+	const prefix = "(root: ";
+	const start = text.indexOf(prefix);
+	if (start < 0) fail("hint without root: " + text);
+	const end = text.indexOf(")", start + prefix.length);
+	return text.slice(start + prefix.length, end);
+};
+if ((await hintRoot(nested)) !== root) fail("expected parent index root");
+if ((await hintRoot(nested)) !== root) fail("expected cached parent index root");
+if ((await hintRoot(root)) !== root) fail("expected cwd index root");
+putDb(nested);
+if ((await hintRoot(nested)) !== nested) fail("expected newly created nearer index root after cache hit");
+dropDb(nested);
+if ((await hintRoot(nested)) !== root) fail("expected fallback to parent after nested db removal");
+dropDb(root);
+if ((await hintRoot(nested)) !== null) fail("expected no hint after root db removal");
+putDb(root);
+if ((await hintRoot(nested)) !== root) fail("expected root hint after db recreated");
+const other = path.join(base, "other");
+mkdirSync(other, { recursive: true });
+putDb(other, "other");
+if ((await hintRoot(other)) !== other) fail("expected cwd change to use its own index");
+rmSync(base, { recursive: true, force: true });
+console.log("ROOT CACHE OK");`;
+const rootCacheResult = await exec(process.execPath, ["--input-type=module", "-e", rootCacheProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (rootCacheResult.code !== 0) fail(`root cache check failed: ${rootCacheResult.stderr || rootCacheResult.stdout}`);
+console.log(rootCacheResult.stdout.trim());
+
+// Background auto-sync single-flight: overlapping turns share one pending
+// sync, the 30s throttle still holds, and completion/removal clears in-flight
+// state plus the language cache on both resolve and reject.
+const syncProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const root = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-sync-"));
+mkdirSync(path.join(root, ".codegraph"));
+writeFileSync(path.join(root, ".codegraph", "codegraph.db"), "db");
+let syncCalls = 0;
+let statusCalls = 0;
+const pending = [];
+const handlers = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const sub = process.platform === "win32" ? args[4] : args[0];
+		if (sub === "version") return { stdout: "", stderr: "", code: 0 };
+		if (sub === "status") {
+			statusCalls++;
+			return { stdout: JSON.stringify({ languages: ["python"] }), stderr: "", code: 0 };
+		}
+		if (sub === "sync") {
+			syncCalls++;
+			return await new Promise((resolve, reject) => pending.push({ resolve, reject }));
+		}
+		if (sub === "init") return { stdout: "ok", stderr: "", code: 0 };
+		return { stdout: "", stderr: "unexpected " + sub, code: 1 };
+	},
+	registerTool() {},
+	registerCommand() {},
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(pi);
+const onStart = handlers.get("session_start");
+const onBefore = handlers.get("before_agent_start");
+const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
+let now = 1_000_000;
+Date.now = () => now;
+await onStart({ reason: "start" }, ctx);
+if (syncCalls !== 1) fail("expected session_start to schedule sync, got " + syncCalls);
+await onStart({ reason: "start" }, ctx);
+if (syncCalls !== 1) fail("overlapping session_start spawned duplicate sync: " + syncCalls);
+now += 60_000;
+const opts1 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts1 }, ctx);
+if (syncCalls !== 1) fail("overlapping turn spawned duplicate sync: " + syncCalls);
+if (statusCalls !== 1) fail("expected initial status probe, got " + statusCalls);
+pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });
+await flush();
+now += 60_000;
+const opts2 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts2 }, ctx);
+if (syncCalls !== 2) fail("expected new sync after resolution, got " + syncCalls);
+if (statusCalls !== 2) fail("expected resolved sync to invalidate language cache, got " + statusCalls);
+const opts3 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts3 }, ctx);
+if (syncCalls !== 2) fail("expected 30s throttle to hold, got " + syncCalls);
+pending.shift().reject(new Error("sync failed"));
+await flush();
+now += 60_000;
+const opts4 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts4 }, ctx);
+if (syncCalls !== 3) fail("expected new sync after rejection, got " + syncCalls);
+if (statusCalls !== 3) fail("expected rejected sync to invalidate language cache, got " + statusCalls);
+pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });
+await flush();
+rmSync(root, { recursive: true, force: true });
+console.log("AUTO-SYNC SINGLE FLIGHT OK");`;
+const syncResult = await exec(process.execPath, ["--input-type=module", "-e", syncProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (syncResult.code !== 0) fail(`auto-sync single-flight check failed: ${syncResult.stderr || syncResult.stdout}`);
+console.log(syncResult.stdout.trim());
 
 rmSync(".smoke-build", { recursive: true, force: true });
 console.log("SMOKE PASS");

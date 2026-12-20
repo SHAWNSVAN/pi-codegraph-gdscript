@@ -50,14 +50,40 @@ function outputOf(result: { stdout: string; stderr: string; code: number }): str
 	return (result.stdout + result.stderr).trim() || `exit ${result.code}`;
 }
 
+const INDEX_DB = path.join(".codegraph", "codegraph.db");
+const indexRootCache = new Map<string, string>();
+
+function invalidateIndexRootCache() {
+	indexRootCache.clear();
+}
+
+async function hasIndexDb(dir: string): Promise<boolean> {
+	try {
+		await fs.access(path.join(dir, INDEX_DB));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 // Nearest ancestor directory containing a CodeGraph index, or null.
 async function findIndexRoot(cwd: string): Promise<string | null> {
-	let dir = path.resolve(cwd);
+	const start = path.resolve(cwd);
+	const cached = indexRootCache.get(start);
+	if (cached) {
+		if (cached !== start && (await hasIndexDb(start))) {
+			indexRootCache.set(start, start);
+			return start;
+		}
+		if (await hasIndexDb(cached)) return cached;
+		indexRootCache.delete(start);
+	}
+	let dir = start;
 	for (;;) {
-		try {
-			await fs.access(path.join(dir, ".codegraph", "codegraph.db"));
+		if (await hasIndexDb(dir)) {
+			indexRootCache.set(start, dir);
 			return dir;
-		} catch { /* keep walking */ }
+		}
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
@@ -87,7 +113,62 @@ const DEFAULT_MAX_FILES = 6;
 const MAX_OUTPUT_BYTES = 4_000;
 const MAX_BLOCK_LINES = 12;
 
-const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+function utf8ByteLength(text: string): number {
+	let bytes = 0;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x80) bytes += 1;
+		else if (code < 0x800) bytes += 2;
+		else if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i++;
+			} else {
+				bytes += 3;
+			}
+		} else bytes += 3;
+	}
+	return bytes;
+}
+
+function utf8PrefixSlice(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	let bytes = 0;
+	let i = 0;
+	for (; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		let size: number;
+		if (code < 0x80) size = 1;
+		else if (code < 0x800) size = 2;
+		else if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) size = 4;
+			else size = 3;
+		} else size = 3;
+		if (bytes + size > maxBytes) break;
+		bytes += size;
+		if (size === 4) i++;
+	}
+	return text.slice(0, i);
+}
+
+function countFenceLines(text: string): number {
+	let count = 0;
+	let start = 0;
+	for (;;) {
+		if (text.startsWith("```", start)) count++;
+		const newline = text.indexOf("\n", start);
+		if (newline < 0) return count;
+		start = newline + 1;
+	}
+}
+
+function truncateAtLine(text: string, maxBytes: number): string {
+	const cut = utf8PrefixSlice(text, maxBytes);
+	const lastNewline = cut.lastIndexOf("\n");
+	return lastNewline > 0 ? cut.slice(0, lastNewline) : cut;
+}
 
 function elideSourceBlocks(text: string): string {
 	const lines = text.split("\n");
@@ -115,22 +196,19 @@ function elideSourceBlocks(text: string): string {
 }
 
 export function capOutput(text: string): string {
-	const originalBytes = utf8Bytes(text);
 	const elided = elideSourceBlocks(text);
-	if (utf8Bytes(elided) <= MAX_OUTPUT_BYTES) return elided;
+	if (utf8ByteLength(elided) <= MAX_OUTPUT_BYTES) return elided;
 	const note =
-		`\n\n[codegraph output capped: ${originalBytes} bytes total, shown under ` +
+		`\n\n[codegraph output capped: ${utf8ByteLength(text)} bytes total, shown under ` +
 		`${MAX_OUTPUT_BYTES}. Narrow the query to specific symbols, or read the named files directly.]`;
-	const budget = MAX_OUTPUT_BYTES - utf8Bytes(note);
-	let cut = elided.slice(0, budget);
-	// Back off to a line boundary; slicing by chars then measuring bytes
-	// keeps multi-byte text safe as long as the final check passes.
-	while (utf8Bytes(cut) > budget) cut = cut.slice(0, Math.floor(cut.length * 0.9));
-	const lastNewline = cut.lastIndexOf("\n");
-	if (lastNewline > 0) cut = cut.slice(0, lastNewline);
-	// Close an unterminated code fence so the note renders outside it.
-	const fences = cut.split("\n").filter((l) => l.startsWith("```")).length;
-	if (fences % 2 === 1) cut += "\n```";
+	const fenceClose = "\n```";
+	let budget = MAX_OUTPUT_BYTES - utf8ByteLength(note);
+	let cut = truncateAtLine(elided, budget);
+	if (countFenceLines(cut) % 2 === 1) {
+		budget = Math.max(0, budget - utf8ByteLength(fenceClose));
+		cut = truncateAtLine(elided, budget);
+		if (countFenceLines(cut) % 2 === 1) cut += fenceClose;
+	}
 	return cut + note;
 }
 
@@ -160,6 +238,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// Timestamp of the last background sync — shared by session_start and the
 	// per-turn auto-sync so both throttle together.
 	let lastAutoSyncAt = 0;
+	const autoSyncInFlight = new Set<string>();
 
 	const languageStatusCache = new Map<string, { signature: string; hasGdscript: boolean }>();
 	const languageStatusInflight = new Map<
@@ -240,12 +319,17 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	}
 
 	function scheduleSync(pi: ExtensionAPI, root: string) {
+		const key = path.resolve(root);
+		if (autoSyncInFlight.has(key)) return;
+		autoSyncInFlight.add(key);
 		lastAutoSyncAt = Date.now();
 		// Incremental sync; near-zero cost when nothing changed.
-		void execCg(pi, ["sync", "-q", root], { timeout: 300_000 }).then(
-			() => invalidateLanguageCache(root),
-			() => invalidateLanguageCache(root),
-		);
+		void execCg(pi, ["sync", "-q", root], { timeout: 300_000 })
+			.then(
+				() => invalidateLanguageCache(root),
+				() => invalidateLanguageCache(root),
+			)
+			.finally(() => autoSyncInFlight.delete(key));
 	}
 	// ── codegraph_explore tool ─────────────────────────────────────────────
 	pi.registerTool({
@@ -322,6 +406,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Indexing ${target} — can take minutes on a large repo…`, "info");
 			}
 			const result = await execCg(pi, ["init", target], { timeout: 1_800_000 });
+			invalidateIndexRootCache();
 			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			const success = result.code === 0;
@@ -351,6 +436,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Syncing CodeGraph for ${target}…`, "info");
 			}
 			const result = await execCg(pi, ["sync", target], { timeout: 300_000 });
+			invalidateIndexRootCache();
 			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			if (ctx.hasUI) {
@@ -455,6 +541,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// ── session_start: CLI check + incremental sync ──────────────────────
 	pi.on("session_start", async (_event, ctx) => {
 		sessionStats = { calls: 0, hits: 0, empty: 0, errors: 0 };
+		invalidateIndexRootCache();
 		invalidateLanguageCache();
 		if (!(await ensureCli(pi))) {
 			if (ctx.hasUI && !notifiedMissing) {
