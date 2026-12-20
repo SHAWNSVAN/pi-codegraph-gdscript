@@ -19,7 +19,7 @@
 从 npm 安装：
 
 ```bash
-pi install npm:@shawsvan/pi-codegraph-gdscript
+pi install npm:@shawn-svan/pi-codegraph-gdscript
 ```
 
 或从 GitHub 安装：

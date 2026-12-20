@@ -19,7 +19,7 @@ A lean fork of CodeGraph support for Pi, targeting the codegraph-rust CLI with G
 Install from npm:
 
 ```bash
-pi install npm:@shawsvan/pi-codegraph-gdscript
+pi install npm:@shawn-svan/pi-codegraph-gdscript
 ```
 
 Or install from GitHub:
