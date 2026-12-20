@@ -230,5 +230,80 @@ await onStart({ reason: "start" }, mockCtx(tmpTestDir));
 rmSync(tmpTestDir, { recursive: true, force: true });
 console.log("session_start OK");
 
+// Language-status cache: hit avoids repeated `status -j`, DB change and
+// init/sync completion invalidate, existing hint text skips the probe.
+const cacheProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const root = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-cache-"));
+mkdirSync(path.join(root, ".codegraph"));
+const db = path.join(root, ".codegraph", "codegraph.db");
+writeFileSync(db, "v1");
+let statusCalls = 0;
+let gdscript = true;
+const handlers = new Map();
+const commands = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const sub = process.platform === "win32" ? args[4] : args[0];
+		if (sub === "version") return { stdout: "", stderr: "", code: 0 };
+		if (sub === "status") {
+			statusCalls++;
+			return { stdout: JSON.stringify({ languages: gdscript ? ["gdscript"] : ["python"] }), stderr: "", code: 0 };
+		}
+		if (sub === "sync" || sub === "init") return { stdout: "ok", stderr: "", code: 0 };
+		return { stdout: "", stderr: "unexpected " + sub, code: 1 };
+	},
+	registerTool() {},
+	registerCommand(name, command) { commands.set(name, command); },
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(pi);
+const onStart = handlers.get("session_start");
+const onBefore = handlers.get("before_agent_start");
+const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
+await onStart({ reason: "start" }, ctx);
+await new Promise((r) => setTimeout(r, 0));
+const pre = { appendSystemPrompt: "# CodeGraph — indexed (root: " + root + ")" };
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: pre }, ctx);
+if (statusCalls !== 0) fail("status ran despite existing hint: " + statusCalls);
+const opts1 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts1 }, ctx);
+if (statusCalls !== 1) fail("expected first status probe, got " + statusCalls);
+if (!opts1.appendSystemPrompt.includes("GDScript \`var state\`")) fail("missing GDScript caveat");
+const opts2 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts2 }, ctx);
+if (statusCalls !== 1) fail("expected cache hit, got " + statusCalls + " status calls");
+if (!opts2.appendSystemPrompt.includes("GDScript \`var state\`")) fail("cache hit lost GDScript caveat");
+gdscript = false;
+writeFileSync(db, "v2-database-changed");
+const opts3 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts3 }, ctx);
+if (statusCalls !== 2) fail("expected DB change to invalidate cache, got " + statusCalls);
+if (opts3.appendSystemPrompt.includes("GDScript \`var state\`")) fail("stale GDScript caveat after DB change");
+gdscript = true;
+await commands.get("codegraph-sync").handler(root, ctx);
+const opts4 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts4 }, ctx);
+if (statusCalls !== 3) fail("expected sync completion to invalidate cache, got " + statusCalls);
+if (!opts4.appendSystemPrompt.includes("GDScript \`var state\`")) fail("sync invalidation lost GDScript caveat");
+gdscript = false;
+await commands.get("codegraph-init").handler(root, ctx);
+const opts5 = {};
+await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts5 }, ctx);
+if (statusCalls !== 4) fail("expected init completion to invalidate cache, got " + statusCalls);
+if (opts5.appendSystemPrompt.includes("GDScript \`var state\`")) fail("init invalidation kept stale caveat");
+rmSync(root, { recursive: true, force: true });
+console.log("LANGUAGE CACHE OK");`;
+const cacheResult = await exec(process.execPath, ["--input-type=module", "-e", cacheProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (cacheResult.code !== 0) fail(`language status cache check failed: ${cacheResult.stderr || cacheResult.stdout}`);
+console.log(cacheResult.stdout.trim());
+
 rmSync(".smoke-build", { recursive: true, force: true });
 console.log("SMOKE PASS");

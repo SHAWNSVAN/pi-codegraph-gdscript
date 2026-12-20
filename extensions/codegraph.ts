@@ -73,24 +73,6 @@ Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signa
 const GDSCRIPT_CAVEAT =
 	"Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript `var state`) do not resolve, so grep-verify before changing a shared symbol.";
 
-async function indexHasGdscript(pi: ExtensionAPI, root: string): Promise<boolean> {
-	if (!(await ensureCli(pi))) return false;
-	try {
-		const result = await execCg(pi, ["status", root, "-j"], { timeout: 30_000 });
-		if (result.code !== 0) return false;
-		const status = JSON.parse(result.stdout);
-		return (
-			Array.isArray(status?.languages) &&
-			status.languages.some(
-				(language: unknown) => typeof language === "string" && language.toLowerCase() === "gdscript",
-			)
-		);
-	} catch {
-		return false;
-	}
-}
-
-
 // Spacing between background auto-syncs: mid-session edits are indexed before
 // the model's next query without spawning a sync process on every single turn.
 const AUTO_SYNC_INTERVAL_MS = 30_000;
@@ -179,10 +161,91 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// per-turn auto-sync so both throttle together.
 	let lastAutoSyncAt = 0;
 
+	const languageStatusCache = new Map<string, { signature: string; hasGdscript: boolean }>();
+	const languageStatusInflight = new Map<
+		string,
+		{ signature: string; generation: number; promise: Promise<boolean | null> }
+	>();
+	let languageCacheGeneration = 0;
+
+	function invalidateLanguageCache(root?: string) {
+		languageCacheGeneration++;
+		if (root) {
+			const key = path.resolve(root);
+			languageStatusCache.delete(key);
+			languageStatusInflight.delete(key);
+		} else {
+			languageStatusCache.clear();
+			languageStatusInflight.clear();
+		}
+	}
+
+	async function indexDbSignature(root: string): Promise<string | null> {
+		try {
+			const st = await fs.stat(path.join(root, ".codegraph", "codegraph.db"), { bigint: true });
+			return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`;
+		} catch {
+			return null;
+		}
+	}
+
+	async function indexHasGdscript(pi: ExtensionAPI, root: string): Promise<boolean> {
+		const key = path.resolve(root);
+		const signature = await indexDbSignature(key);
+		if (signature === null) {
+			invalidateLanguageCache(key);
+			return false;
+		}
+		const cached = languageStatusCache.get(key);
+		if (cached?.signature === signature) return cached.hasGdscript;
+		languageStatusCache.delete(key);
+		const inflight = languageStatusInflight.get(key);
+		if (inflight?.signature === signature) {
+			return (await inflight.promise) ?? false;
+		}
+		if (!(await ensureCli(pi))) return false;
+		const generation = languageCacheGeneration;
+		const entry = {
+			signature,
+			generation,
+			promise: Promise.resolve(null as boolean | null),
+		};
+		entry.promise = (async (): Promise<boolean | null> => {
+			try {
+				const result = await execCg(pi, ["status", key, "-j"], { timeout: 30_000 });
+				if (result.code !== 0) return null;
+				const status = JSON.parse(result.stdout);
+				if (!Array.isArray(status?.languages)) return null;
+				return status.languages.some(
+					(language: unknown) => typeof language === "string" && language.toLowerCase() === "gdscript",
+				);
+			} catch {
+				return null;
+			}
+		})();
+		languageStatusInflight.set(key, entry);
+		try {
+			const detected = await entry.promise;
+			if (
+				detected !== null &&
+				generation === languageCacheGeneration &&
+				languageStatusInflight.get(key) === entry
+			) {
+				languageStatusCache.set(key, { signature, hasGdscript: detected });
+			}
+			return detected ?? false;
+		} finally {
+			if (languageStatusInflight.get(key) === entry) languageStatusInflight.delete(key);
+		}
+	}
+
 	function scheduleSync(pi: ExtensionAPI, root: string) {
 		lastAutoSyncAt = Date.now();
 		// Incremental sync; near-zero cost when nothing changed.
-		void execCg(pi, ["sync", "-q", root], { timeout: 300_000 }).catch(() => {});
+		void execCg(pi, ["sync", "-q", root], { timeout: 300_000 }).then(
+			() => invalidateLanguageCache(root),
+			() => invalidateLanguageCache(root),
+		);
 	}
 	// ── codegraph_explore tool ─────────────────────────────────────────────
 	pi.registerTool({
@@ -259,6 +322,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Indexing ${target} — can take minutes on a large repo…`, "info");
 			}
 			const result = await execCg(pi, ["init", target], { timeout: 1_800_000 });
+			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			const success = result.code === 0;
 			if (ctx.hasUI) {
@@ -287,6 +351,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Syncing CodeGraph for ${target}…`, "info");
 			}
 			const result = await execCg(pi, ["sync", target], { timeout: 300_000 });
+			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			if (ctx.hasUI) {
 				ctx.ui.notify(out, result.code === 0 ? "info" : "warning");
@@ -390,6 +455,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// ── session_start: CLI check + incremental sync ──────────────────────
 	pi.on("session_start", async (_event, ctx) => {
 		sessionStats = { calls: 0, hits: 0, empty: 0, errors: 0 };
+		invalidateLanguageCache();
 		if (!(await ensureCli(pi))) {
 			if (ctx.hasUI && !notifiedMissing) {
 				notifiedMissing = true;
@@ -431,14 +497,13 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		// later extension's sections/appendSystemPrompt edits (load-order
 		// fragility). Mutating appendSystemPrompt composes in any order.
 		const options = event.systemPromptOptions;
+		if (!options || typeof options !== "object") return;
+		const existing = options.appendSystemPrompt ?? "";
+		if (existing.includes("# CodeGraph — indexed")) return;
 		const hint =
 			INDEX_HINT.replace("$ROOT", root) +
 			((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "");
-		if (!options || typeof options !== "object") return;
-		const existing = options.appendSystemPrompt ?? "";
-		if (!existing.includes("# CodeGraph — indexed")) {
-			options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
-		}
+		options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
 	});
 
 }
