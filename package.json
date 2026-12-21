@@ -1,7 +1,7 @@
 {
 	"name": "@shawn-svan/pi-codegraph-gdscript",
-	"version": "0.1.0",
-	"description": "Lean CodeGraph support for pi \u2014 codegraph_explore via the codegraph-rust CLI (GDScript/Godot)",
+	"version": "0.1.1",
+	"description": "Lean CodeGraph support for pi — codegraph_explore via the codegraph-rust CLI (GDScript/Godot)",
 	"type": "module",
 	"keywords": [
 		"pi-package",
