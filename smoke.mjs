@@ -1,6 +1,6 @@
 // Smoke test: run the compiled extension against a mock pi + real codegraph CLI.
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import codegraphExtension, { capOutput } from "./.smoke-build/codegraph.js";
@@ -44,6 +44,17 @@ const cliPresent = () => execCalls.some((c) => subcommand(c) === "version" && c.
 
 const ctx = (cwd) => ({ cwd, hasUI: false, ui: { notify: () => {}, setStatus: () => {} } });
 const fail = (msg) => { console.error("FAIL:", msg); process.exit(1); };
+
+const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+const entries = pkg.pi?.extensions;
+if (!Array.isArray(entries) || entries.length !== 1 || entries[0] !== "./extensions/codegraph.ts") {
+	fail(`expected pi.extensions ["./extensions/codegraph.ts"], got: ${JSON.stringify(entries)}`);
+}
+const entryFile = new URL(entries[0], import.meta.url);
+if (!existsSync(entryFile) || !statSync(entryFile).isFile()) {
+	fail(`declared extension entry is not an existing file: ${entries[0]}`);
+}
+console.log("Package entry OK");
 
 // Scenario A: unindexed project → upstream "not initialized" passthrough.
 const repoRoot = process.cwd();
