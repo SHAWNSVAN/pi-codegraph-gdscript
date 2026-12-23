@@ -14,7 +14,7 @@
 		"url": "git+https://github.com/SHAWNSVAN/pi-codegraph-gdscript.git"
 	},
 	"author": "izhimu",
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSE",
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*"
 	},
