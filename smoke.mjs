@@ -140,15 +140,37 @@ const tmpTestDir = ".smoke-tmp";
 rmSync(tmpTestDir, { recursive: true, force: true });
 mkdirSync(tmpTestDir, { recursive: true });
 
-// before_agent_start: no hint when unindexed (lean), full hint when indexed
-// (including subdirectories of an indexed root), chained prompts untouched
+// before_agent_start: unindexed hint (tool requires an index; no hint without
+// systemPromptOptions), full hint when indexed (including subdirectories of an
+// indexed root), chained prompts untouched
 const onBeforeStart = handlers.get("before_agent_start") ?? fail("before_agent_start not registered");
 // Hermetic unindexed dir under the OS temp root: this repo itself may be
 // indexed, and index detection walks parent directories.
 const bareDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-smoke-"));
-const aware = await onBeforeStart({ systemPrompt: "BASE" }, ctx(bareDir));
-if (aware !== undefined) {
-	fail(`expected no hint for unindexed dir, got: ${JSON.stringify(aware)}`);
+const bareNoOpts = await onBeforeStart({ systemPrompt: "BASE" }, ctx(bareDir));
+if (bareNoOpts !== undefined) {
+	fail(`expected no fallback without systemPromptOptions for unindexed dir, got: ${JSON.stringify(bareNoOpts)}`);
+}
+const bareOpts = { appendSystemPrompt: "OTHER" };
+const bareReturn = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: bareOpts }, ctx(bareDir));
+if (bareReturn !== undefined) {
+	fail(`expected no return when systemPromptOptions present, got: ${JSON.stringify(bareReturn)}`);
+}
+if (!bareOpts.appendSystemPrompt.startsWith("OTHER\n\n# CodeGraph — not indexed")) {
+	fail(`expected unindexed hint appended after existing appendSystemPrompt, got: ${bareOpts.appendSystemPrompt}`);
+}
+if (!bareOpts.appendSystemPrompt.includes("codegraph_explore") || !bareOpts.appendSystemPrompt.includes("/codegraph-init")) {
+	fail(`expected unindexed hint to name the tool and index command, got: ${bareOpts.appendSystemPrompt}`);
+}
+if (!bareOpts.appendSystemPrompt.includes("do not call it now")) {
+	fail(`expected unindexed hint to forbid calling before indexing, got: ${bareOpts.appendSystemPrompt}`);
+}
+if (bareOpts.appendSystemPrompt.includes("# CodeGraph — indexed") || bareOpts.appendSystemPrompt.includes("untyped receivers")) {
+	fail(`unindexed dir must not get indexed or GDScript hint, got: ${bareOpts.appendSystemPrompt}`);
+}
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: bareOpts }, ctx(bareDir));
+if (bareOpts.appendSystemPrompt.split("# CodeGraph — not indexed").length !== 2) {
+	fail("expected no double-injection of unindexed hint into appendSystemPrompt");
 }
 
 mkdirSync(`${tmpTestDir}/.codegraph`, { recursive: true });
@@ -381,6 +403,10 @@ const hintRoot = async (cwd) => {
 	);
 	const text = opts.appendSystemPrompt ?? "";
 	if (!text) return null;
+	if (text.includes("# CodeGraph — not indexed")) {
+		if (!text.includes("/codegraph-init")) fail("unindexed hint missing init command: " + text);
+		return null;
+	}
 	const prefix = "(root: ";
 	const start = text.indexOf(prefix);
 	if (start < 0) fail("hint without root: " + text);

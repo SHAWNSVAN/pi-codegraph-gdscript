@@ -7,7 +7,7 @@
 ## 功能
 
 - **单一查询工具。** `codegraph_explore` 接受符号名或自然语言问题，返回逐行编号的源码原文与调用路径。
-- **感知索引的提示词。** 已建立索引的项目会在每轮收到精简的系统提示词，要求 agent 在 grep/read 前先调用 `codegraph_explore`。提示词以追加方式写入，不会替换其他扩展添加的内容，并能在上下文压缩后保留。未建立索引的项目不会收到提示词。
+- **感知索引的提示词。** 未建立索引的项目会收到一行系统提示词：`codegraph_explore` 需要索引，在 `/codegraph-init` 建好索引前不要调用，建好后应先于 grep/read 使用。已建立索引的项目会在每轮收到精简的系统提示词，要求 agent 在 grep/read 前先调用 `codegraph_explore`。提示词以追加方式写入，不会替换其他扩展添加的内容，并能在上下文压缩后保留。
 - **仅在相关时提示 GDScript 限制。** 扩展通过 `codegraph status -j` 检查语言列表。只有索引包含 GDScript 时才追加提示：调用方与影响范围仅为下界，因为未标注类型的接收者不会解析，修改共享符号前应使用 grep 核实。状态查询失败时保留通用提示。
 - **有界输出。** 代码围栏中的源码块在 12 行后省略超出部分。`codegraph_explore`、`/codegraph-audit`、`/codegraph-callers` 与 `/codegraph-impact` 的输出限制在 4,000 UTF-8 字节以内（包含截断说明），低于 context-mode 的 4,096 字节结果切点。输出超出上限时，扩展会补全未闭合的代码围栏，并提示 agent 缩小查询范围或直接读取所指文件。
 - **斜杠命令。** 索引、同步、状态、锁恢复、Godot 资源审计、调用方与影响范围通过斜杠命令提供，不增加额外的模型可见工具 schema，也不占用常驻提示词空间。
@@ -79,7 +79,7 @@ How does the project load save data?
 本 fork 基于 [izhimu/pi-codegraph](https://github.com/izhimu/pi-codegraph)，后者是面向 [Pi](https://github.com/earendil-works/pi) 的 CodeGraph 扩展。本 fork 将桥接目标从上游的 `codegraph` CLI 改为 [codegraph-rust](https://github.com/sunerpy/codegraph-rust)（支持 GDScript/Godot，无遥测）。
 
 - 保留 `codegraph_explore`、生命周期命令、向上查找索引、会话统计与后台自动同步。
-- 移除上游的 skill、`promptSnippet` 与 `promptGuidelines`。未建立索引的项目不再注入提示词；已建立索引的项目只通过 `systemPromptOptions.appendSystemPrompt` 追加一段精简提示。
+- 移除上游的 skill、`promptSnippet` 与 `promptGuidelines`。未建立索引的项目通过 `systemPromptOptions.appendSystemPrompt` 追加一行精简提示，说明 `codegraph_explore` 在 `/codegraph-init` 建好索引前必然报错、不要调用；已建立索引的项目也通过同一方式追加一段精简的 explore 优先提示。
 - 新增 GDScript 提示，仅在 `codegraph status -j` 的语言数据报告 GDScript 时出现。
 - 新增零常驻提示词成本的 `/codegraph-audit`、`/codegraph-callers` 与 `/codegraph-impact` 斜杠命令。
 - 将 `maxFiles` 限制在 1–20 并默认设为 6，省略超长源码块，并把 explore 与图命令输出限制在 4,000 字节 UTF-8 预算内。

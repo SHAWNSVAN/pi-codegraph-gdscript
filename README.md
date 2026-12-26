@@ -7,7 +7,7 @@ A lean fork of CodeGraph support for Pi, targeting the codegraph-rust CLI with G
 ## Features
 
 - **Single query tool.** `codegraph_explore` accepts a symbol name or natural-language question and returns verbatim, line-numbered source plus call paths.
-- **Index-aware prompting.** Indexed projects receive a compact system-prompt hint each turn that directs the agent to call `codegraph_explore` before grep/read. The hint is appended without replacing other extensions' prompt additions and survives compaction. Unindexed projects receive no prompt hint.
+- **Index-aware prompting.** Unindexed projects receive a one-line system-prompt hint that `codegraph_explore` requires an index, must not be called before `/codegraph-init` builds one, and should be used before grep/read once indexed. Indexed projects receive a compact system-prompt hint each turn that directs the agent to call `codegraph_explore` before grep/read. The hint is appended without replacing other extensions' prompt additions and survives compaction.
 - **GDScript caveat only when relevant.** The extension checks the language list from `codegraph status -j`. Only GDScript indexes add the caveat that callers and blast radius are a lower bound because untyped receivers do not resolve, so shared symbols should be grep-verified. A status failure keeps the generic hint.
 - **Bounded output.** Fenced source blocks are elided after 12 lines. Output from `codegraph_explore`, `/codegraph-audit`, `/codegraph-callers`, and `/codegraph-impact` is capped to 4,000 UTF-8 bytes including the truncation note, below context-mode's 4,096-byte result cut. When output is capped, an open code fence is closed and the agent is told to narrow the query or read the named files.
 - **Slash commands.** Indexing, sync, status, lock recovery, Godot resource audit, callers, and impact are exposed as slash commands without adding another model-visible tool schema or consuming resident prompt space.
@@ -79,7 +79,7 @@ The lifecycle commands default to the current directory or the supplied path. `a
 This fork is based on [izhimu/pi-codegraph](https://github.com/izhimu/pi-codegraph), a [Pi](https://github.com/earendil-works/pi) extension for CodeGraph. It retargets the bridge from the upstream `codegraph` CLI to [codegraph-rust](https://github.com/sunerpy/codegraph-rust) (GDScript/Godot support, no telemetry).
 
 - Retains `codegraph_explore`, the lifecycle commands, ancestor index lookup, session stats, and background auto-sync.
-- Removes the upstream skill, `promptSnippet`, and `promptGuidelines`. Unindexed projects receive no prompt hint; indexed projects receive one compact hint appended through `systemPromptOptions.appendSystemPrompt`.
+- Removes the upstream skill, `promptSnippet`, and `promptGuidelines`. Unindexed projects receive one compact hint appended through `systemPromptOptions.appendSystemPrompt` telling the model that `codegraph_explore` errors until `/codegraph-init` builds an index and must not be called before then; indexed projects receive one compact explore-first hint appended the same way.
 - Adds the GDScript caveat only when the CodeGraph index reports GDScript in `codegraph status -j` language data.
 - Adds `/codegraph-audit`, `/codegraph-callers`, and `/codegraph-impact` as zero-resident-cost slash commands.
 - Clamps `maxFiles` to 1–20, defaults it to 6, elides long source blocks, and caps explore and graph-command output to a 4,000-byte UTF-8 budget.

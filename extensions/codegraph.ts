@@ -96,6 +96,8 @@ async function findIndexRoot(cwd: string): Promise<string | null> {
 const INDEX_HINT = `# CodeGraph — indexed (root: $ROOT)
 Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text. Returned source is verbatim, safe to edit.`;
 
+const UNINDEXED_HINT = `# CodeGraph — not indexed: \`codegraph_explore\` errors until this project has an index; do not call it now. Run \`/codegraph-init\` to build the index, then call \`codegraph_explore\` before grep/read.`;
+
 const GDSCRIPT_CAVEAT =
 	"Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript `var state`) do not resolve, so grep-verify before changing a shared symbol.";
 
@@ -563,8 +565,8 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// extensions chain through the same value). Re-evaluated each turn, so it
 	// survives compaction, picks up indexes built mid-session via
 	// /codegraph-init, and resets to the base prompt automatically when the
-	// index is gone. Unindexed projects get a one-line awareness hint so the
-	// model knows the tool exists instead of defaulting to grep.
+	// index is gone. Unindexed projects get a one-line hint that the tool
+	// requires an index and must not be called until /codegraph-init runs.
 	pi.on("before_agent_start", async (event, ctx) => {
 		const root = await findIndexRoot(ctx.cwd);
 		// Auto-sync (fire-and-forget, throttled): index mid-session edits before
@@ -576,9 +578,6 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		) {
 			scheduleSync(pi, root);
 		}
-		// Unindexed projects get no hint: zero resident cost until the user
-		// opts in with /codegraph-init. The tool description alone suffices.
-		if (!root) return;
 		// Append via systemPromptOptions, never return a full systemPrompt:
 		// returning one becomes forceSystemPrompt and silently drops every
 		// later extension's sections/appendSystemPrompt edits (load-order
@@ -586,6 +585,11 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		const options = event.systemPromptOptions;
 		if (!options || typeof options !== "object") return;
 		const existing = options.appendSystemPrompt ?? "";
+		if (!root) {
+			if (existing.includes("# CodeGraph — not indexed")) return;
+			options.appendSystemPrompt = existing ? `${existing}\n\n${UNINDEXED_HINT}` : UNINDEXED_HINT;
+			return;
+		}
 		if (existing.includes("# CodeGraph — indexed")) return;
 		const hint =
 			INDEX_HINT.replace("$ROOT", root) +
