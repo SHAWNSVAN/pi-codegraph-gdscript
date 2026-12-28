@@ -276,6 +276,56 @@ rmSync(bareDir, { recursive: true, force: true });
 rmSync(emptyDir, { recursive: true, force: true });
 console.log("before_agent_start hint OK");
 
+// A host can reuse the same systemPromptOptions object across requests. State
+// changes in one session must replace the owned CodeGraph hint so every request
+// has exactly one hint matching the current index state.
+const transitionDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-transition-"));
+const transitionCtx = ctx(transitionDir);
+const transitionOpts = { appendSystemPrompt: "OTHER" };
+const countHints = (text, marker) => text.split(marker).length - 1;
+function assertSingleTransitionHint(label, indexed) {
+	const text = transitionOpts.appendSystemPrompt;
+	if (!text.includes("OTHER")) fail(`${label}: lost other appendSystemPrompt: ${text}`);
+	if (countHints(text, "# CodeGraph — indexed") + countHints(text, "# CodeGraph — not indexed") !== 1) {
+		fail(`${label}: expected exactly one CodeGraph hint, got: ${text}`);
+	}
+	if (indexed) {
+		if (countHints(text, "# CodeGraph — indexed") !== 1 || !text.includes(`# CodeGraph — indexed (root: ${transitionDir})`)) {
+			fail(`${label}: expected one indexed hint for current root, got: ${text}`);
+		}
+		if (text.includes("# CodeGraph — not indexed")) fail(`${label}: kept unindexed hint: ${text}`);
+	} else {
+		if (countHints(text, "# CodeGraph — not indexed") !== 1) {
+			fail(`${label}: expected one unindexed hint, got: ${text}`);
+		}
+		if (text.includes("# CodeGraph — indexed")) fail(`${label}: kept indexed hint: ${text}`);
+	}
+}
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("unindexed initial", false);
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("unindexed repeat", false);
+transitionOpts.appendSystemPrompt += "\n\nLATER";
+mkdirSync(path.join(transitionDir, ".codegraph"));
+writeFileSync(path.join(transitionDir, ".codegraph", "codegraph.db"), "dummy-db");
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("unindexed -> indexed", true);
+if (!transitionOpts.appendSystemPrompt.includes("LATER")) {
+	fail(`unindexed -> indexed: lost other appendSystemPrompt: ${transitionOpts.appendSystemPrompt}`);
+}
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("indexed repeat", true);
+rmSync(path.join(transitionDir, ".codegraph"), { recursive: true, force: true });
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("indexed -> unindexed", false);
+if (!transitionOpts.appendSystemPrompt.includes("LATER")) {
+	fail(`indexed -> unindexed: lost other appendSystemPrompt: ${transitionOpts.appendSystemPrompt}`);
+}
+await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+assertSingleTransitionHint("unindexed repeat after reverse", false);
+rmSync(transitionDir, { recursive: true, force: true });
+console.log("Hint state transitions OK");
+
 const mockCtx = (cwd) => ({
 	cwd,
 	hasUI: true,

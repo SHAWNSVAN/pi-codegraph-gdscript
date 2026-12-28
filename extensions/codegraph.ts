@@ -98,6 +98,13 @@ Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signa
 
 const UNINDEXED_HINT = `# CodeGraph — not indexed: \`codegraph_explore\` errors until this project has an index; do not call it now. Run \`/codegraph-init\` to build the index, then call \`codegraph_explore\` before grep/read.`;
 
+function isCodeGraphHint(section: string): boolean {
+	return (
+		section.startsWith("# CodeGraph — indexed (root: ") ||
+		section.startsWith("# CodeGraph — not indexed: ")
+	);
+}
+
 const GDSCRIPT_CAVEAT =
 	"Callers/blast radius are a lower bound: untyped receivers (e.g. GDScript `var state`) do not resolve, so grep-verify before changing a shared symbol.";
 
@@ -565,8 +572,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// extensions chain through the same value). Re-evaluated each turn, so it
 	// survives compaction, picks up indexes built mid-session via
 	// /codegraph-init, and resets to the base prompt automatically when the
-	// index is gone. Unindexed projects get a one-line hint that the tool
-	// requires an index and must not be called until /codegraph-init runs.
+	// index is gone. The extension owns its hint sections in appendSystemPrompt:
+	// every request must contain exactly one CodeGraph hint matching the current
+	// index state, so state changes replace any previous CodeGraph hint.
 	pi.on("before_agent_start", async (event, ctx) => {
 		const root = await findIndexRoot(ctx.cwd);
 		// Auto-sync (fire-and-forget, throttled): index mid-session edits before
@@ -585,16 +593,20 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		const options = event.systemPromptOptions;
 		if (!options || typeof options !== "object") return;
 		const existing = options.appendSystemPrompt ?? "";
+		const sections = existing.split("\n\n");
+		const ownedHints = sections.filter(isCodeGraphHint);
 		if (!root) {
-			if (existing.includes("# CodeGraph — not indexed")) return;
-			options.appendSystemPrompt = existing ? `${existing}\n\n${UNINDEXED_HINT}` : UNINDEXED_HINT;
-			return;
+			if (ownedHints.length === 1 && ownedHints[0] === UNINDEXED_HINT) return;
+		} else {
+			const heading = `# CodeGraph — indexed (root: ${root})`;
+			if (ownedHints.length === 1 && ownedHints[0].split("\n")[0] === heading) return;
 		}
-		if (existing.includes("# CodeGraph — indexed")) return;
-		const hint =
-			INDEX_HINT.replace("$ROOT", root) +
-			((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "");
-		options.appendSystemPrompt = existing ? `${existing}\n\n${hint}` : hint;
+		const kept = sections.filter((section) => !isCodeGraphHint(section)).join("\n\n");
+		const hint = root
+			? INDEX_HINT.replace("$ROOT", root) +
+				((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "")
+			: UNINDEXED_HINT;
+		options.appendSystemPrompt = kept ? `${kept}\n\n${hint}` : hint;
 	});
 
 }
