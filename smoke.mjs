@@ -140,71 +140,62 @@ const tmpTestDir = ".smoke-tmp";
 rmSync(tmpTestDir, { recursive: true, force: true });
 mkdirSync(tmpTestDir, { recursive: true });
 
-// before_agent_start: unindexed hint (tool requires an index; no hint without
-// systemPromptOptions), full hint when indexed (including subdirectories of an
-// indexed root), chained prompts untouched
+// before_agent_start: returns the chained system prompt with one owned CodeGraph
+// hint matching the index state (including subdirectories of an indexed root),
+// preserving all other prompt content; systemPromptOptions stays read-only.
 const onBeforeStart = handlers.get("before_agent_start") ?? fail("before_agent_start not registered");
 // Hermetic unindexed dir under the OS temp root: this repo itself may be
 // indexed, and index detection walks parent directories.
 const bareDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-smoke-"));
-const bareNoOpts = await onBeforeStart({ systemPrompt: "BASE" }, ctx(bareDir));
-if (bareNoOpts !== undefined) {
-	fail(`expected no fallback without systemPromptOptions for unindexed dir, got: ${JSON.stringify(bareNoOpts)}`);
-}
 const bareOpts = { appendSystemPrompt: "OTHER" };
-const bareReturn = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: bareOpts }, ctx(bareDir));
-if (bareReturn !== undefined) {
-	fail(`expected no return when systemPromptOptions present, got: ${JSON.stringify(bareReturn)}`);
+const bareReturn = await onBeforeStart({ systemPrompt: "OTHER", systemPromptOptions: bareOpts }, ctx(bareDir));
+const bareText = bareReturn?.systemPrompt ?? "";
+if (!bareText.startsWith("OTHER\n\n# CodeGraph — not indexed")) {
+	fail(`expected unindexed hint appended after existing prompt, got: ${bareText}`);
 }
-if (!bareOpts.appendSystemPrompt.startsWith("OTHER\n\n# CodeGraph — not indexed")) {
-	fail(`expected unindexed hint appended after existing appendSystemPrompt, got: ${bareOpts.appendSystemPrompt}`);
+if (!bareText.includes("codegraph_explore") || !bareText.includes("/codegraph-init")) {
+	fail(`expected unindexed hint to name the tool and index command, got: ${bareText}`);
 }
-if (!bareOpts.appendSystemPrompt.includes("codegraph_explore") || !bareOpts.appendSystemPrompt.includes("/codegraph-init")) {
-	fail(`expected unindexed hint to name the tool and index command, got: ${bareOpts.appendSystemPrompt}`);
+if (!bareText.includes("do not call it now")) {
+	fail(`expected unindexed hint to forbid calling before indexing, got: ${bareText}`);
 }
-if (!bareOpts.appendSystemPrompt.includes("do not call it now")) {
-	fail(`expected unindexed hint to forbid calling before indexing, got: ${bareOpts.appendSystemPrompt}`);
+if (bareText.includes("# CodeGraph — indexed") || bareText.includes("untyped receivers")) {
+	fail(`unindexed dir must not get indexed or GDScript hint, got: ${bareText}`);
 }
-if (bareOpts.appendSystemPrompt.includes("# CodeGraph — indexed") || bareOpts.appendSystemPrompt.includes("untyped receivers")) {
-	fail(`unindexed dir must not get indexed or GDScript hint, got: ${bareOpts.appendSystemPrompt}`);
+if (bareOpts.appendSystemPrompt !== "OTHER") {
+	fail(`systemPromptOptions must stay read-only, got: ${bareOpts.appendSystemPrompt}`);
 }
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: bareOpts }, ctx(bareDir));
-if (bareOpts.appendSystemPrompt.split("# CodeGraph — not indexed").length !== 2) {
-	fail("expected no double-injection of unindexed hint into appendSystemPrompt");
+const bareRepeat = await onBeforeStart({ systemPrompt: bareText, systemPromptOptions: bareOpts }, ctx(bareDir));
+if (bareRepeat?.systemPrompt?.split("# CodeGraph — not indexed").length !== 2) {
+	fail("expected no double-injection of unindexed hint into returned prompt");
 }
 
 mkdirSync(`${tmpTestDir}/.codegraph`, { recursive: true });
 writeFileSync(`${tmpTestDir}/.codegraph/codegraph.db`, "dummy-db");
-// Hint goes into systemPromptOptions.appendSystemPrompt and nothing is
-// returned — returning a full systemPrompt would become forceSystemPrompt
-// and drop later extensions' section edits. Hosts without
-// systemPromptOptions (legacy Pi, oh-my-pi) get no hint: no fallback.
 const opts = { appendSystemPrompt: "OTHER" };
-const viaOpts = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
-if (viaOpts !== undefined) fail(`expected no return when systemPromptOptions present, got: ${JSON.stringify(viaOpts)}`);
-if (!opts.appendSystemPrompt.startsWith("OTHER\n\n# CodeGraph — indexed")) {
-	fail(`expected hint appended after existing appendSystemPrompt, got: ${opts.appendSystemPrompt}`);
+const indexedReturn = await onBeforeStart({ systemPrompt: "OTHER", systemPromptOptions: opts }, ctx(tmpTestDir));
+const indexedText = indexedReturn?.systemPrompt ?? "";
+if (!indexedText.startsWith("OTHER\n\n# CodeGraph — indexed")) {
+	fail(`expected hint appended after existing prompt, got: ${indexedText}`);
 }
-if (!opts.appendSystemPrompt.includes("codegraph_explore")) {
-	fail(`expected generic explore hint, got: ${opts.appendSystemPrompt}`);
+if (!indexedText.includes("codegraph_explore")) {
+	fail(`expected generic explore hint, got: ${indexedText}`);
 }
-if (opts.appendSystemPrompt.includes("untyped receivers")) {
-	fail(`expected no GDScript caveat when detection fails, got: ${opts.appendSystemPrompt}`);
+if (indexedText.includes("untyped receivers")) {
+	fail(`expected no GDScript caveat when detection fails, got: ${indexedText}`);
 }
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: opts }, ctx(tmpTestDir));
-if (opts.appendSystemPrompt.split("# CodeGraph — indexed").length !== 2) {
-	fail("expected no double-injection into appendSystemPrompt");
+if (opts.appendSystemPrompt !== "OTHER") {
+	fail(`systemPromptOptions must stay read-only, got: ${opts.appendSystemPrompt}`);
+}
+const indexedRepeat = await onBeforeStart({ systemPrompt: indexedText, systemPromptOptions: opts }, ctx(tmpTestDir));
+if (indexedRepeat?.systemPrompt?.split("# CodeGraph — indexed").length !== 2) {
+	fail("expected no double-injection into returned prompt");
 }
 mkdirSync(`${tmpTestDir}/sub/dir`, { recursive: true });
-const subOpts = {};
-const subdirHint = await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: subOpts }, ctx(`${tmpTestDir}/sub/dir`));
-if (subdirHint !== undefined || !subOpts.appendSystemPrompt?.includes("# CodeGraph — indexed")) {
-	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subOpts)}`);
+const subdirHint = await onBeforeStart({ systemPrompt: "BASE" }, ctx(`${tmpTestDir}/sub/dir`));
+if (!subdirHint?.systemPrompt?.includes("# CodeGraph — indexed")) {
+	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subdirHint)}`);
 }
-const noOpts = await onBeforeStart({ systemPrompt: "BASE" }, ctx(tmpTestDir));
-if (noOpts !== undefined) fail(`expected no fallback without systemPromptOptions, got: ${JSON.stringify(noOpts)}`);
-const arrayShape = await onBeforeStart({ systemPrompt: ["BASE_A", "BASE_B"] }, ctx(tmpTestDir));
-if (arrayShape !== undefined) fail(`expected no oh-my-pi fallback, got: ${JSON.stringify(arrayShape)}`);
 // GDScript caveat comes from the CodeGraph index's language data: present for
 // an indexed GDScript project, absent for an indexed non-GDScript project.
 if (cliPresent()) {
@@ -219,17 +210,13 @@ if (cliPresent()) {
 		return dir;
 	};
 	const gdDir = await initProject("pi-codegraph-gd-", "main.gd", "extends Node\nvar state\nfunc _ready():\n\tpass\n");
-	const gdOpts = {};
-	await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: gdOpts }, ctx(gdDir));
-	const gdHint = gdOpts.appendSystemPrompt ?? "";
+	const gdHint = (await onBeforeStart({ systemPrompt: "BASE" }, ctx(gdDir)))?.systemPrompt ?? "";
 	if (!gdHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for GDScript project, got: ${gdHint}`);
 	if (!gdHint.includes("GDScript `var state`") || !gdHint.includes("grep-verify")) {
 		fail(`expected GDScript caveat for GDScript index, got: ${gdHint}`);
 	}
 	const pyDir = await initProject("pi-codegraph-py-", "main.py", "def foo():\n    pass\n");
-	const pyOpts = {};
-	await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: pyOpts }, ctx(pyDir));
-	const pyHint = pyOpts.appendSystemPrompt ?? "";
+	const pyHint = (await onBeforeStart({ systemPrompt: "BASE" }, ctx(pyDir)))?.systemPrompt ?? "";
 	if (!pyHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for Python project, got: ${pyHint}`);
 	if (pyHint.includes("untyped receivers") || pyHint.includes("Callers/blast radius are a lower bound")) {
 		fail(`expected no GDScript caveat for non-GDScript index, got: ${pyHint}`);
@@ -276,16 +263,16 @@ rmSync(bareDir, { recursive: true, force: true });
 rmSync(emptyDir, { recursive: true, force: true });
 console.log("before_agent_start hint OK");
 
-// A host can reuse the same systemPromptOptions object across requests. State
-// changes in one session must replace the owned CodeGraph hint so every request
-// has exactly one hint matching the current index state.
+// State changes in one session must replace the owned CodeGraph hint in the
+// chained system prompt so every request has exactly one hint matching the
+// current index state while preserving other extensions' prompt sections.
 const transitionDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-transition-"));
 const transitionCtx = ctx(transitionDir);
-const transitionOpts = { appendSystemPrompt: "OTHER" };
+let transitionPrompt = "OTHER";
 const countHints = (text, marker) => text.split(marker).length - 1;
 function assertSingleTransitionHint(label, indexed) {
-	const text = transitionOpts.appendSystemPrompt;
-	if (!text.includes("OTHER")) fail(`${label}: lost other appendSystemPrompt: ${text}`);
+	const text = transitionPrompt;
+	if (!text.includes("OTHER")) fail(`${label}: lost other prompt section: ${text}`);
 	if (countHints(text, "# CodeGraph — indexed") + countHints(text, "# CodeGraph — not indexed") !== 1) {
 		fail(`${label}: expected exactly one CodeGraph hint, got: ${text}`);
 	}
@@ -301,30 +288,175 @@ function assertSingleTransitionHint(label, indexed) {
 		if (text.includes("# CodeGraph — indexed")) fail(`${label}: kept indexed hint: ${text}`);
 	}
 }
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+const transitionCall = async () => {
+	const result = await onBeforeStart({ systemPrompt: transitionPrompt }, transitionCtx);
+	transitionPrompt = result?.systemPrompt ?? "";
+};
+await transitionCall();
 assertSingleTransitionHint("unindexed initial", false);
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+await transitionCall();
 assertSingleTransitionHint("unindexed repeat", false);
-transitionOpts.appendSystemPrompt += "\n\nLATER";
+transitionPrompt += "\n\nLATER";
 mkdirSync(path.join(transitionDir, ".codegraph"));
 writeFileSync(path.join(transitionDir, ".codegraph", "codegraph.db"), "dummy-db");
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+await transitionCall();
 assertSingleTransitionHint("unindexed -> indexed", true);
-if (!transitionOpts.appendSystemPrompt.includes("LATER")) {
-	fail(`unindexed -> indexed: lost other appendSystemPrompt: ${transitionOpts.appendSystemPrompt}`);
+if (!transitionPrompt.includes("LATER")) {
+	fail(`unindexed -> indexed: lost other prompt section: ${transitionPrompt}`);
 }
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+await transitionCall();
 assertSingleTransitionHint("indexed repeat", true);
 rmSync(path.join(transitionDir, ".codegraph"), { recursive: true, force: true });
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+await transitionCall();
 assertSingleTransitionHint("indexed -> unindexed", false);
-if (!transitionOpts.appendSystemPrompt.includes("LATER")) {
-	fail(`indexed -> unindexed: lost other appendSystemPrompt: ${transitionOpts.appendSystemPrompt}`);
+if (!transitionPrompt.includes("LATER")) {
+	fail(`indexed -> unindexed: lost other prompt section: ${transitionPrompt}`);
 }
-await onBeforeStart({ systemPrompt: "BASE", systemPromptOptions: transitionOpts }, transitionCtx);
+await transitionCall();
 assertSingleTransitionHint("unindexed repeat after reverse", false);
 rmSync(transitionDir, { recursive: true, force: true });
 console.log("Hint state transitions OK");
+
+// Real Pi AgentSession lifecycle: the hint must reach the system prompt passed
+// to the provider through the chained before_agent_start return value, across
+// unindexed / indexed / transitions / repeats, preserving other extensions'
+// prompts on both sides and the user's appended prompt.
+const lifecycleProbe = `import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import ext from ${JSON.stringify(extensionUrl)};
+const fail = (m) => { console.error(m); process.exit(1); };
+const cwd = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-lifecycle-"));
+const captured = [];
+const handlers = new Map();
+const pi = {
+	exec: async () => ({ stdout: "", stderr: "", code: 1 }),
+	registerTool: () => {},
+	registerCommand: () => {},
+	on: (e, h) => handlers.set(e, h),
+	sendMessage: () => {},
+};
+ext(pi);
+const mkExt = (name, beforeAgentStart) => ({
+	path: name,
+	resolvedPath: name,
+	sourceInfo: { source: "local" },
+	handlers: new Map([["before_agent_start", [beforeAgentStart]]]),
+	tools: new Map(),
+	messageRenderers: new Map(),
+	entryRenderers: new Map(),
+	commands: new Map(),
+	flags: new Map(),
+	shortcuts: new Map(),
+});
+const appendOther = (label) => (event) => ({ systemPrompt: event.systemPrompt + "\\n\\n" + label });
+const extensions = [
+	mkExt("other-before", appendOther("OTHER_BEFORE")),
+	mkExt("codegraph", handlers.get("before_agent_start")),
+	mkExt("other-after", appendOther("OTHER_AFTER")),
+];
+const resourceLoader = {
+	getExtensions: () => ({
+		extensions,
+		runtime: { flagValues: new Map(), pendingProviderRegistrations: [], pendingNativeProviderRegistrations: [] },
+	}),
+	getSystemPrompt: () => undefined,
+	getAppendSystemPrompt: () => ["USER_APPEND"],
+	getSkills: () => ({ skills: [] }),
+	getAgentsFiles: () => ({ agentsFiles: [] }),
+	getPrompts: () => ({ prompts: [] }),
+	reload: async () => {},
+};
+const model = {
+	provider: "stub",
+	id: "stub-model",
+	api: "openai-completions",
+	name: "Stub",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1000,
+	maxTokens: 100,
+};
+const streamSimple = async (_m, context) => {
+	captured.push(context.systemPrompt);
+	const finalMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "ok" }],
+		api: "openai-completions",
+		provider: "stub",
+		model: "stub-model",
+		usage: { input: 0, output: 1, totalTokens: 1 },
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+	return {
+		[Symbol.asyncIterator]: async function* () {
+			yield { type: "start", partial: { ...finalMessage, content: [] } };
+			yield { type: "done" };
+		},
+		result: async () => finalMessage,
+	};
+};
+const modelRuntime = {
+	streamSimple,
+	getAuth: async () => undefined,
+	hasConfiguredAuth: () => true,
+	getModel: () => model,
+	getProvider: () => undefined,
+	isUsingOAuth: () => false,
+};
+const { session } = await createAgentSession({
+	cwd,
+	sessionManager: SessionManager.inMemory(),
+	resourceLoader,
+	model,
+	modelRuntime,
+	noTools: true,
+	thinkingLevel: "off",
+});
+const count = (text, marker) => text.split(marker).length - 1;
+function check(label, indexed) {
+	const sys = captured.at(-1) ?? "";
+	if (!sys.includes("OTHER_BEFORE") || !sys.includes("OTHER_AFTER")) {
+		fail(label + ": lost other extension prompts: " + sys);
+	}
+	if (!sys.includes("USER_APPEND")) fail(label + ": lost user append prompt: " + sys);
+	const un = count(sys, "# CodeGraph — not indexed");
+	const ix = count(sys, "# CodeGraph — indexed");
+	if (un + ix !== 1) fail(label + ": expected exactly one CodeGraph hint, got unindexed=" + un + " indexed=" + ix + ": " + sys);
+	if (indexed) {
+		if (ix !== 1 || !sys.includes("# CodeGraph — indexed (root: " + cwd + ")")) fail(label + ": missing indexed hint for root: " + sys);
+		if (un !== 0) fail(label + ": kept unindexed hint: " + sys);
+	} else {
+		if (un !== 1) fail(label + ": missing unindexed hint: " + sys);
+		if (ix !== 0) fail(label + ": kept indexed hint: " + sys);
+	}
+}
+await session.prompt("turn 1 unindexed");
+check("unindexed initial", false);
+await session.prompt("turn 2 unindexed repeat");
+check("unindexed repeat", false);
+mkdirSync(path.join(cwd, ".codegraph"));
+writeFileSync(path.join(cwd, ".codegraph", "codegraph.db"), "dummy");
+await session.prompt("turn 3 indexed");
+check("unindexed -> indexed", true);
+await session.prompt("turn 4 indexed repeat");
+check("indexed repeat", true);
+rmSync(path.join(cwd, ".codegraph"), { recursive: true, force: true });
+await session.prompt("turn 5 unindexed after removal");
+check("indexed -> unindexed", false);
+await session.prompt("turn 6 unindexed repeat after removal");
+check("unindexed repeat after removal", false);
+rmSync(cwd, { recursive: true, force: true });
+console.log("PROVIDER SYSTEM PROMPT LIFECYCLE OK");`;
+const lifecycleResult = await exec(process.execPath, ["--input-type=module", "-e", lifecycleProbe], {
+	timeout: 60_000,
+	cwd: repoRoot,
+});
+if (lifecycleResult.code !== 0) fail(`provider system prompt lifecycle check failed: ${lifecycleResult.stderr || lifecycleResult.stdout}`);
+console.log(lifecycleResult.stdout.trim());
 
 const mockCtx = (cwd) => ({
 	cwd,
@@ -374,35 +506,28 @@ const onBefore = handlers.get("before_agent_start");
 const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
 await onStart({ reason: "start" }, ctx);
 await new Promise((r) => setTimeout(r, 0));
-const pre = { appendSystemPrompt: "# CodeGraph — indexed (root: " + root + ")" };
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: pre }, ctx);
-if (statusCalls !== 0) fail("status ran despite existing hint: " + statusCalls);
-const opts1 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts1 }, ctx);
+const getPrompt = async () => (await onBefore({ systemPrompt: "BASE" }, ctx))?.systemPrompt ?? "";
+const text1 = await getPrompt();
 if (statusCalls !== 1) fail("expected first status probe, got " + statusCalls);
-if (!opts1.appendSystemPrompt.includes("GDScript \`var state\`")) fail("missing GDScript caveat");
-const opts2 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts2 }, ctx);
+if (!text1.includes("GDScript \`var state\`")) fail("missing GDScript caveat");
+const text2 = await getPrompt();
 if (statusCalls !== 1) fail("expected cache hit, got " + statusCalls + " status calls");
-if (!opts2.appendSystemPrompt.includes("GDScript \`var state\`")) fail("cache hit lost GDScript caveat");
+if (!text2.includes("GDScript \`var state\`")) fail("cache hit lost GDScript caveat");
 gdscript = false;
 writeFileSync(db, "v2-database-changed");
-const opts3 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts3 }, ctx);
+const text3 = await getPrompt();
 if (statusCalls !== 2) fail("expected DB change to invalidate cache, got " + statusCalls);
-if (opts3.appendSystemPrompt.includes("GDScript \`var state\`")) fail("stale GDScript caveat after DB change");
+if (text3.includes("GDScript \`var state\`")) fail("stale GDScript caveat after DB change");
 gdscript = true;
 await commands.get("codegraph-sync").handler(root, ctx);
-const opts4 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts4 }, ctx);
+const text4 = await getPrompt();
 if (statusCalls !== 3) fail("expected sync completion to invalidate cache, got " + statusCalls);
-if (!opts4.appendSystemPrompt.includes("GDScript \`var state\`")) fail("sync invalidation lost GDScript caveat");
+if (!text4.includes("GDScript \`var state\`")) fail("sync invalidation lost GDScript caveat");
 gdscript = false;
 await commands.get("codegraph-init").handler(root, ctx);
-const opts5 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts5 }, ctx);
+const text5 = await getPrompt();
 if (statusCalls !== 4) fail("expected init completion to invalidate cache, got " + statusCalls);
-if (opts5.appendSystemPrompt.includes("GDScript \`var state\`")) fail("init invalidation kept stale caveat");
+if (text5.includes("GDScript \`var state\`")) fail("init invalidation kept stale caveat");
 rmSync(root, { recursive: true, force: true });
 console.log("LANGUAGE CACHE OK");`;
 const cacheResult = await exec(process.execPath, ["--input-type=module", "-e", cacheProbe], {
@@ -446,12 +571,11 @@ const pi = {
 ext(pi);
 const onBefore = handlers.get("before_agent_start");
 const hintRoot = async (cwd) => {
-	const opts = {};
-	await onBefore(
-		{ systemPrompt: "BASE", systemPromptOptions: opts },
+	const result = await onBefore(
+		{ systemPrompt: "BASE" },
 		{ cwd, hasUI: false, ui: { notify() {}, setStatus() {} } },
 	);
-	const text = opts.appendSystemPrompt ?? "";
+	const text = result?.systemPrompt ?? "";
 	if (!text) return null;
 	if (text.includes("# CodeGraph — not indexed")) {
 		if (!text.includes("/codegraph-init")) fail("unindexed hint missing init command: " + text);
@@ -534,25 +658,21 @@ if (syncCalls !== 1) fail("expected session_start to schedule sync, got " + sync
 await onStart({ reason: "start" }, ctx);
 if (syncCalls !== 1) fail("overlapping session_start spawned duplicate sync: " + syncCalls);
 now += 60_000;
-const opts1 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts1 }, ctx);
+await onBefore({ systemPrompt: "BASE" }, ctx);
 if (syncCalls !== 1) fail("overlapping turn spawned duplicate sync: " + syncCalls);
 if (statusCalls !== 1) fail("expected initial status probe, got " + statusCalls);
 pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });
 await flush();
 now += 60_000;
-const opts2 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts2 }, ctx);
+await onBefore({ systemPrompt: "BASE" }, ctx);
 if (syncCalls !== 2) fail("expected new sync after resolution, got " + syncCalls);
 if (statusCalls !== 2) fail("expected resolved sync to invalidate language cache, got " + statusCalls);
-const opts3 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts3 }, ctx);
+await onBefore({ systemPrompt: "BASE" }, ctx);
 if (syncCalls !== 2) fail("expected 30s throttle to hold, got " + syncCalls);
 pending.shift().reject(new Error("sync failed"));
 await flush();
 now += 60_000;
-const opts4 = {};
-await onBefore({ systemPrompt: "BASE", systemPromptOptions: opts4 }, ctx);
+await onBefore({ systemPrompt: "BASE" }, ctx);
 if (syncCalls !== 3) fail("expected new sync after rejection, got " + syncCalls);
 if (statusCalls !== 3) fail("expected rejected sync to invalidate language cache, got " + statusCalls);
 pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });

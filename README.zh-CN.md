@@ -79,7 +79,7 @@ How does the project load save data?
 本 fork 基于 [izhimu/pi-codegraph](https://github.com/izhimu/pi-codegraph)，后者是面向 [Pi](https://github.com/earendil-works/pi) 的 CodeGraph 扩展。本 fork 将桥接目标从上游的 `codegraph` CLI 改为 [codegraph-rust](https://github.com/sunerpy/codegraph-rust)（支持 GDScript/Godot，无遥测）。
 
 - 保留 `codegraph_explore`、生命周期命令、向上查找索引、会话统计与后台自动同步。
-- 移除上游的 skill、`promptSnippet` 与 `promptGuidelines`。未建立索引的项目通过 `systemPromptOptions.appendSystemPrompt` 追加一行精简提示，说明 `codegraph_explore` 在 `/codegraph-init` 建好索引前必然报错、不要调用；已建立索引的项目也通过同一方式追加一段精简的 explore 优先提示。
+- 移除上游的 skill、`promptSnippet` 与 `promptGuidelines`。每次 `before_agent_start` 返回追加了恰好一条当前索引状态提示的链式 system prompt：未建立索引的项目会收到提示，说明 `codegraph_explore` 在 `/codegraph-init` 建好索引前必然报错、不要调用；已建立索引的项目会收到 explore 优先提示。其他扩展的提示段保持原样。
 - 新增 GDScript 提示，仅在 `codegraph status -j` 的语言数据报告 GDScript 时出现。
 - 新增零常驻提示词成本的 `/codegraph-audit`、`/codegraph-callers` 与 `/codegraph-impact` 斜杠命令。
 - 将 `maxFiles` 限制在 1–20 并默认设为 6，省略超长源码块，并把 explore 与图命令输出限制在 4,000 字节 UTF-8 预算内。

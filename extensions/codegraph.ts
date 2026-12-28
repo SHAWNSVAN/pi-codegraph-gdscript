@@ -568,13 +568,11 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 
 
 	// ── before_agent_start: auto-sync + system-prompt hint, every turn ───
-	// Appended to the current system prompt (never replaces it — other
-	// extensions chain through the same value). Re-evaluated each turn, so it
-	// survives compaction, picks up indexes built mid-session via
-	// /codegraph-init, and resets to the base prompt automatically when the
-	// index is gone. The extension owns its hint sections in appendSystemPrompt:
-	// every request must contain exactly one CodeGraph hint matching the current
-	// index state, so state changes replace any previous CodeGraph hint.
+	// Pi rebuilds the base prompt each turn and chains the `systemPrompt`
+	// returned by handlers into every provider request; systemPromptOptions is
+	// inspection-only. The extension owns its CodeGraph hint sections in that
+	// chained string: replace any owned sections with exactly one hint matching
+	// the current index state, keeping all other prompt content intact.
 	pi.on("before_agent_start", async (event, ctx) => {
 		const root = await findIndexRoot(ctx.cwd);
 		// Auto-sync (fire-and-forget, throttled): index mid-session edits before
@@ -586,27 +584,15 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		) {
 			scheduleSync(pi, root);
 		}
-		// Append via systemPromptOptions, never return a full systemPrompt:
-		// returning one becomes forceSystemPrompt and silently drops every
-		// later extension's sections/appendSystemPrompt edits (load-order
-		// fragility). Mutating appendSystemPrompt composes in any order.
-		const options = event.systemPromptOptions;
-		if (!options || typeof options !== "object") return;
-		const existing = options.appendSystemPrompt ?? "";
-		const sections = existing.split("\n\n");
-		const ownedHints = sections.filter(isCodeGraphHint);
-		if (!root) {
-			if (ownedHints.length === 1 && ownedHints[0] === UNINDEXED_HINT) return;
-		} else {
-			const heading = `# CodeGraph — indexed (root: ${root})`;
-			if (ownedHints.length === 1 && ownedHints[0].split("\n")[0] === heading) return;
-		}
-		const kept = sections.filter((section) => !isCodeGraphHint(section)).join("\n\n");
 		const hint = root
 			? INDEX_HINT.replace("$ROOT", root) +
 				((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "")
 			: UNINDEXED_HINT;
-		options.appendSystemPrompt = kept ? `${kept}\n\n${hint}` : hint;
+		const kept = event.systemPrompt
+			.split("\n\n")
+			.filter((section) => !isCodeGraphHint(section))
+			.join("\n\n");
+		return { systemPrompt: kept ? `${kept}\n\n${hint}` : hint };
 	});
 
 }
