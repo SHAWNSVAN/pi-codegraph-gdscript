@@ -42,7 +42,7 @@ const subcommand = (rec) => {
 const syncCount = () => execCalls.filter((c) => subcommand(c) === "sync").length;
 const cliPresent = () => execCalls.some((c) => subcommand(c) === "version" && c.code === 0);
 
-const ctx = (cwd) => ({ cwd, hasUI: false, ui: { notify: () => {}, setStatus: () => {} } });
+const ctx = (cwd) => ({ cwd, hasUI: false, ui: { notify: () => {} } });
 const fail = (msg) => { console.error("FAIL:", msg); process.exit(1); };
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -131,13 +131,12 @@ mkdirSync(tmpTestDir, { recursive: true });
 
 // before_agent_start: returns the chained system prompt with one owned CodeGraph
 // hint matching the index state (including subdirectories of an indexed root),
-// preserving all other prompt content; systemPromptOptions stays read-only.
+// preserving all other prompt content.
 const onBeforeStart = handlers.get("before_agent_start") ?? fail("before_agent_start not registered");
 // Hermetic unindexed dir under the OS temp root: this repo itself may be
 // indexed, and index detection walks parent directories.
 const bareDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-smoke-"));
-const bareOpts = { appendSystemPrompt: "OTHER" };
-const bareReturn = await onBeforeStart({ systemPrompt: "OTHER", systemPromptOptions: bareOpts }, ctx(bareDir));
+const bareReturn = await onBeforeStart({ systemPrompt: "OTHER" }, ctx(bareDir));
 const bareText = bareReturn?.systemPrompt ?? "";
 if (!bareText.startsWith("OTHER\n\n# CodeGraph — not indexed")) {
 	fail(`expected unindexed hint appended after existing prompt, got: ${bareText}`);
@@ -148,18 +147,14 @@ if (!bareText.includes("codegraph_explore") || !bareText.includes("/codegraph-in
 if (bareText.includes("# CodeGraph — indexed")) {
 	fail(`unindexed dir must not get indexed hint, got: ${bareText}`);
 }
-if (bareOpts.appendSystemPrompt !== "OTHER") {
-	fail(`systemPromptOptions must stay read-only, got: ${bareOpts.appendSystemPrompt}`);
-}
-const bareRepeat = await onBeforeStart({ systemPrompt: bareText, systemPromptOptions: bareOpts }, ctx(bareDir));
+const bareRepeat = await onBeforeStart({ systemPrompt: bareText }, ctx(bareDir));
 if (bareRepeat?.systemPrompt?.split("# CodeGraph — not indexed").length !== 2) {
 	fail("expected no double-injection of unindexed hint into returned prompt");
 }
 
 mkdirSync(`${tmpTestDir}/.codegraph`, { recursive: true });
 writeFileSync(`${tmpTestDir}/.codegraph/codegraph.db`, "dummy-db");
-const opts = { appendSystemPrompt: "OTHER" };
-const indexedReturn = await onBeforeStart({ systemPrompt: "OTHER", systemPromptOptions: opts }, ctx(tmpTestDir));
+const indexedReturn = await onBeforeStart({ systemPrompt: "OTHER" }, ctx(tmpTestDir));
 const indexedText = indexedReturn?.systemPrompt ?? "";
 if (!indexedText.startsWith("OTHER\n\n# CodeGraph — indexed")) {
 	fail(`expected hint appended after existing prompt, got: ${indexedText}`);
@@ -167,10 +162,7 @@ if (!indexedText.startsWith("OTHER\n\n# CodeGraph — indexed")) {
 if (!indexedText.includes("codegraph_explore")) {
 	fail(`expected generic explore hint, got: ${indexedText}`);
 }
-if (opts.appendSystemPrompt !== "OTHER") {
-	fail(`systemPromptOptions must stay read-only, got: ${opts.appendSystemPrompt}`);
-}
-const indexedRepeat = await onBeforeStart({ systemPrompt: indexedText, systemPromptOptions: opts }, ctx(tmpTestDir));
+const indexedRepeat = await onBeforeStart({ systemPrompt: indexedText }, ctx(tmpTestDir));
 if (indexedRepeat?.systemPrompt?.split("# CodeGraph — indexed").length !== 2) {
 	fail("expected no double-injection into returned prompt");
 }
@@ -293,7 +285,7 @@ rmSync(tmpTestDir, { recursive: true, force: true });
 console.log("session_start OK");
 
 // Language-status cache: hit avoids repeated `status -j`, DB change and
-// init/sync completion invalidate, existing hint text skips the probe.
+// init/sync completion invalidate.
 const cacheProbe = `import ext from ${JSON.stringify(extensionUrl)};
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
@@ -326,7 +318,7 @@ const pi = {
 ext(pi);
 const onStart = handlers.get("session_start");
 const onBefore = handlers.get("before_agent_start");
-const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
+const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
 await onStart({ reason: "start" }, ctx);
 await new Promise((r) => setTimeout(r, 0));
 const getPrompt = async () => (await onBefore({ systemPrompt: "BASE" }, ctx))?.systemPrompt ?? "";
@@ -357,12 +349,12 @@ console.log(cacheResult.stdout.trim());
 
 // Ancestor root resolution: nested roots, new/removed .codegraph/codegraph.db,
 // and cwd changes.
-const rootCacheProbe = `import ext from ${JSON.stringify(extensionUrl)};
+const rootProbe = `import ext from ${JSON.stringify(extensionUrl)};
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 const fail = (m) => { console.error(m); process.exit(1); };
-const base = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-rootcache-"));
+const base = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-root-"));
 const root = path.join(base, "project");
 const nested = path.join(root, "sub", "dir");
 mkdirSync(nested, { recursive: true });
@@ -391,7 +383,7 @@ const onBefore = handlers.get("before_agent_start");
 const hintRoot = async (cwd) => {
 	const result = await onBefore(
 		{ systemPrompt: "BASE" },
-		{ cwd, hasUI: false, ui: { notify() {}, setStatus() {} } },
+		{ cwd, hasUI: false, ui: { notify() {} } },
 	);
 	const text = result?.systemPrompt ?? "";
 	if (!text) return null;
@@ -420,13 +412,13 @@ mkdirSync(other, { recursive: true });
 putDb(other, "other");
 if ((await hintRoot(other)) !== other) fail("expected cwd change to use its own index");
 rmSync(base, { recursive: true, force: true });
-console.log("ROOT CACHE OK");`;
-const rootCacheResult = await exec(process.execPath, ["--input-type=module", "-e", rootCacheProbe], {
+console.log("ROOT OK");`;
+const rootResult = await exec(process.execPath, ["--input-type=module", "-e", rootProbe], {
 	timeout: 30_000,
 	cwd: repoRoot,
 });
-if (rootCacheResult.code !== 0) fail(`root cache check failed: ${rootCacheResult.stderr || rootCacheResult.stdout}`);
-console.log(rootCacheResult.stdout.trim());
+if (rootResult.code !== 0) fail(`root check failed: ${rootResult.stderr || rootResult.stdout}`);
+console.log(rootResult.stdout.trim());
 
 // Background auto-sync single-flight: overlapping turns share one pending
 // sync, the 30s throttle still holds, and completion/removal clears in-flight
@@ -467,7 +459,7 @@ const pi = {
 ext(pi);
 const onStart = handlers.get("session_start");
 const onBefore = handlers.get("before_agent_start");
-const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
+const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
 let now = 1_000_000;
 Date.now = () => now;
 await onStart({ reason: "start" }, ctx);
