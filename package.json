@@ -1,6 +1,6 @@
 {
 	"name": "@shawn-svan/pi-codegraph-gdscript",
-	"version": "0.1.4",
+	"version": "0.1.5",
 	"description": "Lean CodeGraph support for pi — codegraph_explore via the codegraph-rust CLI (GDScript/Godot)",
 	"type": "module",
 	"keywords": [
@@ -34,7 +34,8 @@
 		]
 	},
 	"files": [
-		".claude", "extensions/",
+		".claude",
+		"extensions/",
 		"CONTEXT.md",
 		"README.md",
 		"README.zh-CN.md",
