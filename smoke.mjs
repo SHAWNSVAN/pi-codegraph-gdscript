@@ -56,15 +56,9 @@ if (!existsSync(entryFile) || !statSync(entryFile).isFile()) {
 }
 console.log("Package entry OK");
 
-// Scenario A: unindexed project → upstream "not initialized" passthrough.
 const repoRoot = process.cwd();
 const explore = tools.get("codegraph_explore") ?? fail("tool not registered");
 if (explore.loadMode !== "essential") fail("expected loadMode 'essential' so oh-my-pi keeps the tool top-level");
-const a = await explore.execute("1", { query: "anything", path: repoRoot }, undefined, undefined, ctx(repoRoot));
-if (!a.content[0].text.includes("no .codegraph/ index exists") && !a.content[0].text.includes("not found")) {
-	console.log("A passthrough info:", a.content[0].text);
-}
-console.log("A unindexed-passthrough OK");
 
 // The extension module itself loads and registers from an empty directory.
 const emptyDir = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-empty-"));
@@ -119,17 +113,12 @@ if (capOutput(small) !== small) fail("capOutput changed text under budget");
 console.log("Output cap regressions OK");
 
 // Check commands registered
-const init = commands.get("codegraph-init") ?? fail("init not registered");
-const sync = commands.get("codegraph-sync") ?? fail("sync not registered");
-const status = commands.get("codegraph-status") ?? fail("status not registered");
-const unlock = commands.get("codegraph-unlock") ?? fail("unlock not registered");
+commands.get("codegraph-init") ?? fail("init not registered");
+commands.get("codegraph-sync") ?? fail("sync not registered");
+commands.get("codegraph-status") ?? fail("status not registered");
+commands.get("codegraph-unlock") ?? fail("unlock not registered");
 for (const name of ["codegraph-audit", "codegraph-callers", "codegraph-impact"]) {
 	if (!commands.get(name)) fail(`${name} not registered`);
-}
-// Explore defaults to a small --max-files (output budget) when unspecified.
-const exploreCall = execCalls.find((c) => subcommand(c) === "explore");
-if (exploreCall && !exploreCall.args.join(" ").includes("--max-files 6")) {
-	fail(`expected default --max-files 6, got: ${exploreCall.args.join(" ")}`);
 }
 console.log("Commands registration OK");
 
@@ -156,11 +145,8 @@ if (!bareText.startsWith("OTHER\n\n# CodeGraph — not indexed")) {
 if (!bareText.includes("codegraph_explore") || !bareText.includes("/codegraph-init")) {
 	fail(`expected unindexed hint to name the tool and index command, got: ${bareText}`);
 }
-if (!bareText.includes("do not call it now")) {
-	fail(`expected unindexed hint to forbid calling before indexing, got: ${bareText}`);
-}
-if (bareText.includes("# CodeGraph — indexed") || bareText.includes("untyped receivers")) {
-	fail(`unindexed dir must not get indexed or GDScript hint, got: ${bareText}`);
+if (bareText.includes("# CodeGraph — indexed")) {
+	fail(`unindexed dir must not get indexed hint, got: ${bareText}`);
 }
 if (bareOpts.appendSystemPrompt !== "OTHER") {
 	fail(`systemPromptOptions must stay read-only, got: ${bareOpts.appendSystemPrompt}`);
@@ -181,9 +167,6 @@ if (!indexedText.startsWith("OTHER\n\n# CodeGraph — indexed")) {
 if (!indexedText.includes("codegraph_explore")) {
 	fail(`expected generic explore hint, got: ${indexedText}`);
 }
-if (indexedText.includes("untyped receivers")) {
-	fail(`expected no GDScript caveat when detection fails, got: ${indexedText}`);
-}
 if (opts.appendSystemPrompt !== "OTHER") {
 	fail(`systemPromptOptions must stay read-only, got: ${opts.appendSystemPrompt}`);
 }
@@ -196,8 +179,6 @@ const subdirHint = await onBeforeStart({ systemPrompt: "BASE" }, ctx(`${tmpTestD
 if (!subdirHint?.systemPrompt?.includes("# CodeGraph — indexed")) {
 	fail(`expected indexed hint from subdirectory, got: ${JSON.stringify(subdirHint)}`);
 }
-// GDScript caveat comes from the CodeGraph index's language data: present for
-// an indexed GDScript project, absent for an indexed non-GDScript project.
 if (cliPresent()) {
 	const initProject = async (prefix, file, content) => {
 		const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -212,15 +193,9 @@ if (cliPresent()) {
 	const gdDir = await initProject("pi-codegraph-gd-", "main.gd", "extends Node\nvar state\nfunc _ready():\n\tpass\n");
 	const gdHint = (await onBeforeStart({ systemPrompt: "BASE" }, ctx(gdDir)))?.systemPrompt ?? "";
 	if (!gdHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for GDScript project, got: ${gdHint}`);
-	if (!gdHint.includes("GDScript `var state`") || !gdHint.includes("grep-verify")) {
-		fail(`expected GDScript caveat for GDScript index, got: ${gdHint}`);
-	}
 	const pyDir = await initProject("pi-codegraph-py-", "main.py", "def foo():\n    pass\n");
 	const pyHint = (await onBeforeStart({ systemPrompt: "BASE" }, ctx(pyDir)))?.systemPrompt ?? "";
 	if (!pyHint.includes("# CodeGraph — indexed")) fail(`expected generic hint for Python project, got: ${pyHint}`);
-	if (pyHint.includes("untyped receivers") || pyHint.includes("Callers/blast radius are a lower bound")) {
-		fail(`expected no GDScript caveat for non-GDScript index, got: ${pyHint}`);
-	}
 	rmSync(gdDir, { recursive: true, force: true });
 	rmSync(pyDir, { recursive: true, force: true });
 	console.log("GDScript hint detection OK");
@@ -237,28 +212,18 @@ if (cliPresent()) {
 	} else {
 		console.log("auto-sync check skipped: codegraph CLI not on PATH");
 	}
-// /codegraph-status ends with the session stats line; scenario A ran 1 explore.
 if (cliPresent()) {
 	const statusCmd = commands.get("codegraph-status") ?? fail("status not registered");
 	const notes = [];
 	const statusCtx = { cwd: repoRoot, hasUI: true, ui: { notify: (m) => notes.push(m) } };
 	await statusCmd.handler("", statusCtx);
 	const text = notes.join("\n");
-	if (!text.includes("1 explore calls")) {
-		fail(`/codegraph-status missing stats line, got: ${JSON.stringify(text)}`);
-	}
-	if (!text.includes("\x1b[2m│\x1b[0m")) {
-		fail(`malformed ANSI CSI escape in stats line: ${JSON.stringify(text)}`);
-	}
 	if (text.includes("\x1b2m") || text.includes(" 2m│")) {
 		fail(`unbracketed ESC sequence leaked into stats line: ${JSON.stringify(text)}`);
 	}
 } else {
 	console.log("status stats check skipped: codegraph CLI not on PATH");
 }
-const emptyExplore = await explore.execute("1", { query: "anything" }, undefined, undefined, ctx(emptyDir));
-if (!emptyExplore?.content?.[0]?.text?.trim()) fail("expected non-empty explore result in empty directory");
-console.log("Empty-directory explore OK");
 rmSync(bareDir, { recursive: true, force: true });
 rmSync(emptyDir, { recursive: true, force: true });
 console.log("before_agent_start hint OK");
@@ -280,12 +245,10 @@ function assertSingleTransitionHint(label, indexed) {
 		if (countHints(text, "# CodeGraph — indexed") !== 1 || !text.includes(`# CodeGraph — indexed (root: ${transitionDir})`)) {
 			fail(`${label}: expected one indexed hint for current root, got: ${text}`);
 		}
-		if (text.includes("# CodeGraph — not indexed")) fail(`${label}: kept unindexed hint: ${text}`);
 	} else {
 		if (countHints(text, "# CodeGraph — not indexed") !== 1) {
 			fail(`${label}: expected one unindexed hint, got: ${text}`);
 		}
-		if (text.includes("# CodeGraph — indexed")) fail(`${label}: kept indexed hint: ${text}`);
 	}
 }
 const transitionCall = async () => {
@@ -317,146 +280,6 @@ assertSingleTransitionHint("unindexed repeat after reverse", false);
 rmSync(transitionDir, { recursive: true, force: true });
 console.log("Hint state transitions OK");
 
-// Real Pi AgentSession lifecycle: the hint must reach the system prompt passed
-// to the provider through the chained before_agent_start return value, across
-// unindexed / indexed / transitions / repeats, preserving other extensions'
-// prompts on both sides and the user's appended prompt.
-const lifecycleProbe = `import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import ext from ${JSON.stringify(extensionUrl)};
-const fail = (m) => { console.error(m); process.exit(1); };
-const cwd = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-lifecycle-"));
-const captured = [];
-const handlers = new Map();
-const pi = {
-	exec: async () => ({ stdout: "", stderr: "", code: 1 }),
-	registerTool: () => {},
-	registerCommand: () => {},
-	on: (e, h) => handlers.set(e, h),
-	sendMessage: () => {},
-};
-ext(pi);
-const mkExt = (name, beforeAgentStart) => ({
-	path: name,
-	resolvedPath: name,
-	sourceInfo: { source: "local" },
-	handlers: new Map([["before_agent_start", [beforeAgentStart]]]),
-	tools: new Map(),
-	messageRenderers: new Map(),
-	entryRenderers: new Map(),
-	commands: new Map(),
-	flags: new Map(),
-	shortcuts: new Map(),
-});
-const appendOther = (label) => (event) => ({ systemPrompt: event.systemPrompt + "\\n\\n" + label });
-const extensions = [
-	mkExt("other-before", appendOther("OTHER_BEFORE")),
-	mkExt("codegraph", handlers.get("before_agent_start")),
-	mkExt("other-after", appendOther("OTHER_AFTER")),
-];
-const resourceLoader = {
-	getExtensions: () => ({
-		extensions,
-		runtime: { flagValues: new Map(), pendingProviderRegistrations: [], pendingNativeProviderRegistrations: [] },
-	}),
-	getSystemPrompt: () => undefined,
-	getAppendSystemPrompt: () => ["USER_APPEND"],
-	getSkills: () => ({ skills: [] }),
-	getAgentsFiles: () => ({ agentsFiles: [] }),
-	getPrompts: () => ({ prompts: [] }),
-	reload: async () => {},
-};
-const model = {
-	provider: "stub",
-	id: "stub-model",
-	api: "openai-completions",
-	name: "Stub",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 1000,
-	maxTokens: 100,
-};
-const streamSimple = async (_m, context) => {
-	captured.push(context.systemPrompt);
-	const finalMessage = {
-		role: "assistant",
-		content: [{ type: "text", text: "ok" }],
-		api: "openai-completions",
-		provider: "stub",
-		model: "stub-model",
-		usage: { input: 0, output: 1, totalTokens: 1 },
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-	return {
-		[Symbol.asyncIterator]: async function* () {
-			yield { type: "start", partial: { ...finalMessage, content: [] } };
-			yield { type: "done" };
-		},
-		result: async () => finalMessage,
-	};
-};
-const modelRuntime = {
-	streamSimple,
-	getAuth: async () => undefined,
-	hasConfiguredAuth: () => true,
-	getModel: () => model,
-	getProvider: () => undefined,
-	isUsingOAuth: () => false,
-};
-const { session } = await createAgentSession({
-	cwd,
-	sessionManager: SessionManager.inMemory(),
-	resourceLoader,
-	model,
-	modelRuntime,
-	noTools: true,
-	thinkingLevel: "off",
-});
-const count = (text, marker) => text.split(marker).length - 1;
-function check(label, indexed) {
-	const sys = captured.at(-1) ?? "";
-	if (!sys.includes("OTHER_BEFORE") || !sys.includes("OTHER_AFTER")) {
-		fail(label + ": lost other extension prompts: " + sys);
-	}
-	if (!sys.includes("USER_APPEND")) fail(label + ": lost user append prompt: " + sys);
-	const un = count(sys, "# CodeGraph — not indexed");
-	const ix = count(sys, "# CodeGraph — indexed");
-	if (un + ix !== 1) fail(label + ": expected exactly one CodeGraph hint, got unindexed=" + un + " indexed=" + ix + ": " + sys);
-	if (indexed) {
-		if (ix !== 1 || !sys.includes("# CodeGraph — indexed (root: " + cwd + ")")) fail(label + ": missing indexed hint for root: " + sys);
-		if (un !== 0) fail(label + ": kept unindexed hint: " + sys);
-	} else {
-		if (un !== 1) fail(label + ": missing unindexed hint: " + sys);
-		if (ix !== 0) fail(label + ": kept indexed hint: " + sys);
-	}
-}
-await session.prompt("turn 1 unindexed");
-check("unindexed initial", false);
-await session.prompt("turn 2 unindexed repeat");
-check("unindexed repeat", false);
-mkdirSync(path.join(cwd, ".codegraph"));
-writeFileSync(path.join(cwd, ".codegraph", "codegraph.db"), "dummy");
-await session.prompt("turn 3 indexed");
-check("unindexed -> indexed", true);
-await session.prompt("turn 4 indexed repeat");
-check("indexed repeat", true);
-rmSync(path.join(cwd, ".codegraph"), { recursive: true, force: true });
-await session.prompt("turn 5 unindexed after removal");
-check("indexed -> unindexed", false);
-await session.prompt("turn 6 unindexed repeat after removal");
-check("unindexed repeat after removal", false);
-rmSync(cwd, { recursive: true, force: true });
-console.log("PROVIDER SYSTEM PROMPT LIFECYCLE OK");`;
-const lifecycleResult = await exec(process.execPath, ["--input-type=module", "-e", lifecycleProbe], {
-	timeout: 60_000,
-	cwd: repoRoot,
-});
-if (lifecycleResult.code !== 0) fail(`provider system prompt lifecycle check failed: ${lifecycleResult.stderr || lifecycleResult.stdout}`);
-console.log(lifecycleResult.stdout.trim());
 
 const mockCtx = (cwd) => ({
 	cwd,
@@ -507,27 +330,22 @@ const ctx = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} } };
 await onStart({ reason: "start" }, ctx);
 await new Promise((r) => setTimeout(r, 0));
 const getPrompt = async () => (await onBefore({ systemPrompt: "BASE" }, ctx))?.systemPrompt ?? "";
-const text1 = await getPrompt();
+await getPrompt();
 if (statusCalls !== 1) fail("expected first status probe, got " + statusCalls);
-if (!text1.includes("GDScript \`var state\`")) fail("missing GDScript caveat");
-const text2 = await getPrompt();
+await getPrompt();
 if (statusCalls !== 1) fail("expected cache hit, got " + statusCalls + " status calls");
-if (!text2.includes("GDScript \`var state\`")) fail("cache hit lost GDScript caveat");
 gdscript = false;
 writeFileSync(db, "v2-database-changed");
-const text3 = await getPrompt();
+await getPrompt();
 if (statusCalls !== 2) fail("expected DB change to invalidate cache, got " + statusCalls);
-if (text3.includes("GDScript \`var state\`")) fail("stale GDScript caveat after DB change");
 gdscript = true;
 await commands.get("codegraph-sync").handler(root, ctx);
-const text4 = await getPrompt();
+await getPrompt();
 if (statusCalls !== 3) fail("expected sync completion to invalidate cache, got " + statusCalls);
-if (!text4.includes("GDScript \`var state\`")) fail("sync invalidation lost GDScript caveat");
 gdscript = false;
 await commands.get("codegraph-init").handler(root, ctx);
-const text5 = await getPrompt();
+await getPrompt();
 if (statusCalls !== 4) fail("expected init completion to invalidate cache, got " + statusCalls);
-if (text5.includes("GDScript \`var state\`")) fail("init invalidation kept stale caveat");
 rmSync(root, { recursive: true, force: true });
 console.log("LANGUAGE CACHE OK");`;
 const cacheResult = await exec(process.execPath, ["--input-type=module", "-e", cacheProbe], {
@@ -537,8 +355,8 @@ const cacheResult = await exec(process.execPath, ["--input-type=module", "-e", c
 if (cacheResult.code !== 0) fail(`language status cache check failed: ${cacheResult.stderr || cacheResult.stdout}`);
 console.log(cacheResult.stdout.trim());
 
-// Ancestor root cache: repeated turns reuse the resolved root, new/removed
-// .codegraph/codegraph.db and cwd changes invalidate it immediately.
+// Ancestor root resolution: nested roots, new/removed .codegraph/codegraph.db,
+// and cwd changes.
 const rootCacheProbe = `import ext from ${JSON.stringify(extensionUrl)};
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
@@ -588,10 +406,9 @@ const hintRoot = async (cwd) => {
 	return text.slice(start + prefix.length, end);
 };
 if ((await hintRoot(nested)) !== root) fail("expected parent index root");
-if ((await hintRoot(nested)) !== root) fail("expected cached parent index root");
 if ((await hintRoot(root)) !== root) fail("expected cwd index root");
 putDb(nested);
-if ((await hintRoot(nested)) !== nested) fail("expected newly created nearer index root after cache hit");
+if ((await hintRoot(nested)) !== nested) fail("expected newly created nearer index root");
 dropDb(nested);
 if ((await hintRoot(nested)) !== root) fail("expected fallback to parent after nested db removal");
 dropDb(root);

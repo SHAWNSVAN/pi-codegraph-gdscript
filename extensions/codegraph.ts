@@ -8,7 +8,7 @@
 // (GDScript/Godot support, no telemetry):
 // https://github.com/sunerpy/codegraph-rust
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -23,7 +23,7 @@ let notifiedMissing = false;
 async function execCg(
 	pi: ExtensionAPI,
 	args: string[],
-	options: { signal?: AbortSignal; timeout?: number; cwd?: string } = {},
+	options: { signal?: AbortSignal; timeout?: number } = {},
 ) {
 	if (process.platform === "win32") {
 		return await pi.exec("cmd.exe", ["/d", "/s", "/c", "codegraph", ...args], options);
@@ -51,11 +51,6 @@ function outputOf(result: { stdout: string; stderr: string; code: number }): str
 }
 
 const INDEX_DB = path.join(".codegraph", "codegraph.db");
-const indexRootCache = new Map<string, string>();
-
-function invalidateIndexRootCache() {
-	indexRootCache.clear();
-}
 
 async function hasIndexDb(dir: string): Promise<boolean> {
 	try {
@@ -68,22 +63,9 @@ async function hasIndexDb(dir: string): Promise<boolean> {
 
 // Nearest ancestor directory containing a CodeGraph index, or null.
 async function findIndexRoot(cwd: string): Promise<string | null> {
-	const start = path.resolve(cwd);
-	const cached = indexRootCache.get(start);
-	if (cached) {
-		if (cached !== start && (await hasIndexDb(start))) {
-			indexRootCache.set(start, start);
-			return start;
-		}
-		if (await hasIndexDb(cached)) return cached;
-		indexRootCache.delete(start);
-	}
-	let dir = start;
+	let dir = path.resolve(cwd);
 	for (;;) {
-		if (await hasIndexDb(dir)) {
-			indexRootCache.set(start, dir);
-			return dir;
-		}
+		if (await hasIndexDb(dir)) return dir;
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
@@ -415,7 +397,6 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Indexing ${target} — can take minutes on a large repo…`, "info");
 			}
 			const result = await execCg(pi, ["init", target], { timeout: 1_800_000 });
-			invalidateIndexRootCache();
 			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			const success = result.code === 0;
@@ -445,7 +426,6 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Syncing CodeGraph for ${target}…`, "info");
 			}
 			const result = await execCg(pi, ["sync", target], { timeout: 300_000 });
-			invalidateIndexRootCache();
 			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
 			const out = outputOf(result);
 			if (ctx.hasUI) {
@@ -550,7 +530,6 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// ── session_start: CLI check + incremental sync ──────────────────────
 	pi.on("session_start", async (_event, ctx) => {
 		sessionStats = { calls: 0, hits: 0, empty: 0, errors: 0 };
-		invalidateIndexRootCache();
 		invalidateLanguageCache();
 		if (!(await ensureCli(pi))) {
 			if (ctx.hasUI && !notifiedMissing) {
