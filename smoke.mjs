@@ -495,5 +495,365 @@ const syncResult = await exec(process.execPath, ["--input-type=module", "-e", sy
 if (syncResult.code !== 0) fail(`auto-sync single-flight check failed: ${syncResult.stderr || syncResult.stdout}`);
 console.log(syncResult.stdout.trim());
 
+// CLI probe failures are not cached: each explicit call re-probes until one
+// succeeds, then the successful probe stays cached.
+const cliProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const root = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-cli-"));
+mkdirSync(path.join(root, ".codegraph"));
+writeFileSync(path.join(root, ".codegraph", "codegraph.db"), "db");
+let versionCalls = 0;
+let statusCalls = 0;
+let versionState = "fail";
+const handlers = new Map();
+const commands = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const cli = process.platform === "win32" ? args.slice(4) : args;
+		if (cli[0] === "version") {
+			versionCalls++;
+			if (versionState === "throw") throw new Error("probe failed");
+			if (versionState === "fail") return { stdout: "", stderr: "missing", code: 1 };
+			return { stdout: "codegraph 0.1", stderr: "", code: 0 };
+		}
+		if (cli[0] === "status") {
+			statusCalls++;
+			return { stdout: JSON.stringify({ languages: ["gdscript"] }), stderr: "", code: 0 };
+		}
+		return { stdout: "", stderr: "unexpected " + cli[0], code: 1 };
+	},
+	registerTool() {},
+	registerCommand(name, command) { commands.set(name, command); },
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(pi);
+const statusCmd = commands.get("codegraph-status");
+if (!statusCmd) fail("status command not registered");
+const ctx = { cwd: root, hasUI: false, ui: { notify: () => {} } };
+await statusCmd.handler("", ctx);
+if (versionCalls !== 1) fail("expected failed CLI probe once, got " + versionCalls);
+if (statusCalls !== 0) fail("status ran despite failed CLI probe: " + statusCalls);
+versionState = "throw";
+await statusCmd.handler("", ctx);
+if (versionCalls !== 2) fail("expected retry after failed CLI probe, got " + versionCalls);
+if (statusCalls !== 0) fail("status ran despite thrown CLI probe: " + statusCalls);
+versionState = "ok";
+await statusCmd.handler("", ctx);
+if (versionCalls !== 3) fail("expected retry after thrown probe to succeed, got " + versionCalls);
+if (statusCalls !== 1) fail("expected status after successful probe, got " + statusCalls);
+await statusCmd.handler("", ctx);
+if (versionCalls !== 3) fail("successful CLI probe was not cached: " + versionCalls);
+if (statusCalls !== 2) fail("expected second status call, got " + statusCalls);
+rmSync(root, { recursive: true, force: true });
+console.log("CLI PROBE RETRY OK");`;
+const cliResult = await exec(process.execPath, ["--input-type=module", "-e", cliProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (cliResult.code !== 0) fail(`CLI probe retry check failed: ${cliResult.stderr || cliResult.stdout}`);
+console.log(cliResult.stdout.trim());
+
+// GDScript language probes cache failures too, retry after invalidation, and
+// stay isolated per index root.
+const languageFailureProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const base = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-langfail-"));
+const rootA = path.join(base, "a");
+const rootB = path.join(base, "b");
+for (const dir of [rootA, rootB]) {
+	mkdirSync(path.join(dir, ".codegraph"), { recursive: true });
+	writeFileSync(path.join(dir, ".codegraph", "codegraph.db"), path.basename(dir) + "-initial");
+}
+const statusCalls = new Map([[rootA, 0], [rootB, 0]]);
+const statusModes = new Map([
+	[rootA, { code: 1 }],
+	[rootB, { code: 0, languages: ["gdscript"] }],
+]);
+const handlers = new Map();
+const commands = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const cli = process.platform === "win32" ? args.slice(4) : args;
+		if (cli[0] === "version") return { stdout: "", stderr: "", code: 0 };
+		if (cli[0] === "status") {
+			const root = path.resolve(cli[1]);
+			statusCalls.set(root, (statusCalls.get(root) ?? 0) + 1);
+			const mode = statusModes.get(root);
+			if (mode.code !== 0) return { stdout: "", stderr: "status failed", code: mode.code };
+			if (mode.badJson) return { stdout: "not-json", stderr: "", code: 0 };
+			return { stdout: JSON.stringify({ languages: mode.languages }), stderr: "", code: 0 };
+		}
+		if (cli[0] === "sync") return { stdout: "ok", stderr: "", code: 0 };
+		return { stdout: "", stderr: "unexpected " + cli[0], code: 1 };
+	},
+	registerTool() {},
+	registerCommand(name, command) { commands.set(name, command); },
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+Date.now = () => 0;
+ext(pi);
+const onBefore = handlers.get("before_agent_start");
+const syncCmd = commands.get("codegraph-sync");
+if (!onBefore || !syncCmd) fail("missing handler or command");
+const promptFor = async (cwd) => (await onBefore({ systemPrompt: "BASE" }, { cwd, hasUI: false, ui: { notify() {} } }))?.systemPrompt ?? "";
+const calls = (root) => statusCalls.get(root) ?? 0;
+const hasCaveat = (text) => text.includes("lower bound");
+if (hasCaveat(await promptFor(rootA))) fail("failed status probe should keep generic hint");
+if (calls(rootA) !== 1) fail("expected first status probe for A, got " + calls(rootA));
+await promptFor(rootA);
+await promptFor(rootA);
+if (calls(rootA) !== 1) fail("failed status probe was not cached, got " + calls(rootA));
+if (!hasCaveat(await promptFor(rootB))) fail("expected GDScript caveat for B");
+if (calls(rootB) !== 1) fail("expected first status probe for B, got " + calls(rootB));
+await promptFor(rootB);
+if (calls(rootB) !== 1) fail("successful status probe not cached for B, got " + calls(rootB));
+if (calls(rootA) !== 1) fail("B probe changed A cache, got " + calls(rootA));
+writeFileSync(path.join(rootB, ".codegraph", "codegraph.db"), "b2-changed-content");
+statusModes.set(rootB, { code: 0, languages: ["python"] });
+if (hasCaveat(await promptFor(rootB))) fail("expected generic hint after B db change to python");
+if (calls(rootB) !== 2) fail("expected B re-probe after db change, got " + calls(rootB));
+if (calls(rootA) !== 1) fail("B db change disturbed A cache, got " + calls(rootA));
+writeFileSync(path.join(rootA, ".codegraph", "codegraph.db"), "a2-changed-content");
+statusModes.set(rootA, { code: 0, languages: ["gdscript"] });
+if (!hasCaveat(await promptFor(rootA))) fail("expected failed status cache to retry after db change");
+if (calls(rootA) !== 2) fail("expected A retry after db change, got " + calls(rootA));
+statusModes.set(rootA, { code: 0, badJson: true });
+writeFileSync(path.join(rootA, ".codegraph", "codegraph.db"), "a3-changed-content");
+if (hasCaveat(await promptFor(rootA))) fail("bad status json should keep generic hint");
+if (calls(rootA) !== 3) fail("expected A probe on bad json, got " + calls(rootA));
+await promptFor(rootA);
+if (calls(rootA) !== 3) fail("bad json probe was not cached, got " + calls(rootA));
+statusModes.set(rootA, { code: 0, languages: ["gdscript"] });
+await syncCmd.handler("", { cwd: rootA, hasUI: false, ui: { notify() {} } });
+if (!hasCaveat(await promptFor(rootA))) fail("sync completion should invalidate cached failure");
+if (calls(rootA) !== 4) fail("expected A retry after sync invalidation, got " + calls(rootA));
+if (calls(rootB) !== 2) fail("A sync invalidation disturbed B cache, got " + calls(rootB));
+rmSync(base, { recursive: true, force: true });
+console.log("LANGUAGE FAILURE CACHE OK");`;
+const languageFailureResult = await exec(process.execPath, ["--input-type=module", "-e", languageFailureProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (languageFailureResult.code !== 0) fail(`language failure cache check failed: ${languageFailureResult.stderr || languageFailureResult.stdout}`);
+console.log(languageFailureResult.stdout.trim());
+
+// Auto-sync outcomes drive the safe-to-edit claim: pending, rejected, and
+// non-zero syncs must drop it from both the hint and explore output; a
+// successful sync restores it.
+const syncStateProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const root = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-sync-state-"));
+mkdirSync(path.join(root, ".codegraph"));
+writeFileSync(path.join(root, ".codegraph", "codegraph.db"), "db");
+let now = 1_000_000;
+Date.now = () => now;
+let syncCalls = 0;
+const pending = [];
+const tools = new Map();
+const handlers = new Map();
+const pi = {
+	exec: async (_command, args) => {
+		const cli = process.platform === "win32" ? args.slice(4) : args;
+		if (cli[0] === "version") return { stdout: "", stderr: "", code: 0 };
+		if (cli[0] === "status") return { stdout: JSON.stringify({ languages: ["python"] }), stderr: "", code: 0 };
+		if (cli[0] === "sync") {
+			syncCalls++;
+			return await new Promise((resolve, reject) => pending.push({ resolve, reject }));
+		}
+		if (cli[0] === "explore") return { stdout: "EXPLORED_SOURCE", stderr: "", code: 0 };
+		return { stdout: "", stderr: "unexpected " + cli[0], code: 1 };
+	},
+	registerTool(t) { tools.set(t.name, t); },
+	registerCommand() {},
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(pi);
+const onStart = handlers.get("session_start");
+const onBefore = handlers.get("before_agent_start");
+const explore = tools.get("codegraph_explore");
+const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
+const prompt = async () => (await onBefore({ systemPrompt: "BASE" }, ctx))?.systemPrompt ?? "";
+const runExplore = async () => {
+	const result = await explore.execute("call", { query: "x" }, undefined, undefined, ctx);
+	return result?.content?.[0]?.text ?? "";
+};
+const assertSafe = (text, label) => {
+	if (!text.includes("verbatim, safe to edit")) fail(label + ": expected safe claim, got: " + text);
+};
+const assertUnsafe = (text, label, marker) => {
+	if (text.includes("safe to edit")) fail(label + ": must not claim safe to edit, got: " + text);
+	if (text.includes("verbatim")) fail(label + ": must not claim verbatim, got: " + text);
+	if (!text.includes(marker)) fail(label + ": expected '" + marker + "', got: " + text);
+};
+await onStart({ reason: "start" }, ctx);
+if (syncCalls !== 1) fail("expected session_start auto-sync, got " + syncCalls);
+assertUnsafe(await prompt(), "pending hint", "still running");
+const pendingExplore = await runExplore();
+assertUnsafe(pendingExplore, "pending explore", "still running");
+if (!pendingExplore.includes("EXPLORED_SOURCE")) fail("pending explore lost source");
+pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });
+await flush();
+assertSafe(await prompt(), "success hint");
+const okExplore = await runExplore();
+if (!okExplore.includes("EXPLORED_SOURCE") || okExplore.includes("may lag")) fail("success explore unexpected: " + okExplore);
+now += 60_000;
+await prompt();
+if (syncCalls !== 2) fail("expected next auto-sync after throttle, got " + syncCalls);
+assertUnsafe(await prompt(), "pending retry hint", "still running");
+pending.shift().reject(new Error("sync failed"));
+await flush();
+assertUnsafe(await prompt(), "rejected sync hint", "sync failed");
+assertUnsafe(await runExplore(), "rejected sync explore", "sync failed");
+now += 60_000;
+await prompt();
+if (syncCalls !== 3) fail("expected auto-sync after rejection, got " + syncCalls);
+pending.shift().resolve({ stdout: "", stderr: "error", code: 1 });
+await flush();
+assertUnsafe(await prompt(), "failed exit sync hint", "sync failed");
+assertUnsafe(await runExplore(), "failed exit sync explore", "sync failed");
+now += 60_000;
+await prompt();
+if (syncCalls !== 4) fail("expected auto-sync after nonzero exit, got " + syncCalls);
+pending.shift().resolve({ stdout: "ok", stderr: "", code: 0 });
+await flush();
+assertSafe(await prompt(), "recovered hint");
+const recoveredExplore = await runExplore();
+if (recoveredExplore.includes("may lag")) fail("recovered explore still warns: " + recoveredExplore);
+rmSync(root, { recursive: true, force: true });
+console.log("SYNC RESULT STATE OK");`;
+const syncStateResult = await exec(process.execPath, ["--input-type=module", "-e", syncStateProbe], {
+	timeout: 30_000,
+	cwd: repoRoot,
+});
+if (syncStateResult.code !== 0) fail(`sync state check failed: ${syncStateResult.stderr || syncStateResult.stdout}`);
+console.log(syncStateResult.stdout.trim());
+
+// Real-path auto-sync: real codegraph init/sync/explore on a temp project.
+// A gated real sync keeps the index pending while an external source rewrite
+// happens, a read-only index forces a real sync failure, and recovery syncs
+// the rewritten source.
+if (cliPresent()) {
+	const syncRealProbe = `import ext from ${JSON.stringify(extensionUrl)};
+import { execFile } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const fail = (m) => { console.error(m); process.exit(1); };
+const run = (command, args, options = {}) =>
+	new Promise((resolve) => {
+		const proc = execFile(command, args, { timeout: options.timeout, cwd: options.cwd }, (err, stdout, stderr) => {
+			resolve({ stdout: String(stdout), stderr: String(stderr), code: err ? (err.code ?? 1) : 0, killed: Boolean(err?.killed) });
+		});
+		if (options.signal) options.signal.addEventListener("abort", () => proc.kill());
+	});
+const cli = (args, options) =>
+	process.platform === "win32"
+		? run("cmd.exe", ["/d", "/s", "/c", "codegraph", ...args], options)
+		: run("codegraph", args, options);
+const root = mkdtempSync(path.join(os.tmpdir(), "pi-codegraph-real-sync-"));
+const file = path.join(root, "main.gd");
+const dbDir = path.join(root, ".codegraph");
+writeFileSync(file, "extends Node\\nvar state\\nfunc _ready():\\n\\tprint(\\"original\\")\\n");
+const initResult = await cli(["init", root], { timeout: 120_000 });
+if (initResult.code !== 0) fail("real codegraph init failed: " + initResult.stdout + initResult.stderr);
+let now = 1_000_000;
+Date.now = () => now;
+let syncGate = null;
+let gatedSyncs = 0;
+const tools = new Map();
+const handlers = new Map();
+const realPi = {
+	exec: async (command, args, options = {}) => {
+		const argv = process.platform === "win32" ? args.slice(4) : args;
+		if (argv[0] === "sync" && syncGate) {
+			gatedSyncs++;
+			await syncGate;
+		}
+		return await run(command, args, options);
+	},
+	registerTool(t) { tools.set(t.name, t); },
+	registerCommand() {},
+	on(event, handler) { handlers.set(event, handler); },
+	sendMessage() {},
+};
+ext(realPi);
+const onStart = handlers.get("session_start");
+const onBefore = handlers.get("before_agent_start");
+const explore = tools.get("codegraph_explore");
+const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
+const prompt = async () => (await onBefore({ systemPrompt: "BASE" }, ctx))?.systemPrompt ?? "";
+const runExplore = async () => {
+	const result = await explore.execute("call", { query: "_ready" }, undefined, undefined, ctx);
+	return result?.content?.[0]?.text ?? "";
+};
+const waitForHint = async (needle, label) => {
+	for (let i = 0; i < 200; i++) {
+		const text = await prompt();
+		if (text.includes(needle)) return text;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	fail(label + ": timed out waiting for hint containing " + needle);
+};
+let releaseSync;
+syncGate = new Promise((r) => { releaseSync = r; });
+await onStart({ reason: "start" }, ctx);
+for (let i = 0; i < 100 && gatedSyncs < 1; i++) await new Promise((r) => setTimeout(r, 10));
+if (gatedSyncs !== 1) fail("expected gated real sync start, got " + gatedSyncs);
+writeFileSync(file, "extends Node\\nvar state\\nfunc _ready():\\n\\tprint(\\"rewritten externally\\")\\n");
+const pendingHint = await prompt();
+if (pendingHint.includes("safe to edit") || !pendingHint.includes("still running")) fail("real pending hint wrong: " + pendingHint);
+const pendingExplore = await runExplore();
+if (pendingExplore.includes("safe to edit")) fail("real pending explore claims safety: " + pendingExplore);
+if (!pendingExplore.includes("still running") || !pendingExplore.includes("main.gd")) fail("real pending explore unexpected: " + pendingExplore);
+releaseSync();
+syncGate = null;
+const safeHint = await waitForHint("verbatim, safe to edit", "real success hint");
+if (safeHint.includes("may lag")) fail("real success hint still warns: " + safeHint);
+const syncedExplore = await runExplore();
+if (!syncedExplore.includes("rewritten externally")) fail("real success explore missing rewritten source: " + syncedExplore);
+if (syncedExplore.includes("may lag") || syncedExplore.includes("safe to edit")) fail("real success explore unexpected: " + syncedExplore);
+if (process.platform !== "win32") {
+	now += 60_000;
+	writeFileSync(file, "extends Node\\nvar state\\nfunc _ready():\\n\\tprint(\\"second rewrite\\")\\n");
+	chmodSync(dbDir, 0o500);
+	await prompt();
+	const failedHint = await waitForHint("Index sync failed", "real failure hint");
+	if (failedHint.includes("safe to edit") || failedHint.includes("verbatim")) fail("real failed hint claims safety: " + failedHint);
+	const failedExplore = await runExplore();
+	if (failedExplore.includes("safe to edit")) fail("real failed explore claims safety: " + failedExplore);
+	if (!failedExplore.includes("sync failed") || !failedExplore.includes("main.gd")) fail("real failed explore unexpected: " + failedExplore);
+	chmodSync(dbDir, 0o700);
+	now += 60_000;
+	await prompt();
+	await waitForHint("verbatim, safe to edit", "real recovery hint");
+	const recoveredExplore = await runExplore();
+	if (!recoveredExplore.includes("second rewrite")) fail("real recovered explore missing rewritten source: " + recoveredExplore);
+	if (recoveredExplore.includes("may lag")) fail("real recovered explore still warns: " + recoveredExplore);
+}
+rmSync(root, { recursive: true, force: true });
+console.log("SYNC REAL PATH OK");`;
+	const syncRealResult = await exec(process.execPath, ["--input-type=module", "-e", syncRealProbe], {
+		timeout: 120_000,
+		cwd: repoRoot,
+	});
+	if (syncRealResult.code !== 0) fail(`sync real path check failed: ${syncRealResult.stderr || syncRealResult.stdout}`);
+	console.log(syncRealResult.stdout.trim());
+} else {
+	console.log("sync real path check skipped: codegraph CLI not on PATH");
+}
+
 rmSync(".smoke-build", { recursive: true, force: true });
 console.log("SMOKE PASS");

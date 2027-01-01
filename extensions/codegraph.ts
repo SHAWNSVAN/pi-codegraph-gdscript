@@ -16,8 +16,8 @@ import * as path from "node:path";
 const INSTALL_HINT =
 	"codegraph CLI not found on PATH. Install codegraph-rust: curl -fsSL https://raw.githubusercontent.com/sunerpy/codegraph-rust/main/scripts/install.sh | sh";
 
-// Result of `codegraph version` this session — null until first check.
-let cliAvailable: boolean | null = null;
+// Set once `codegraph version` succeeds; failed probes are retried.
+let cliAvailable = false;
 let notifiedMissing = false;
 
 async function execCg(
@@ -32,10 +32,10 @@ async function execCg(
 }
 
 async function ensureCli(pi: ExtensionAPI): Promise<boolean> {
-	if (cliAvailable !== null) return cliAvailable;
+	if (cliAvailable) return true;
 	try {
 		const result = await execCg(pi, ["version"], { timeout: 10_000 });
-		cliAvailable = result.code === 0;
+		cliAvailable = result.code === 0 && !result.killed;
 	} catch {
 		cliAvailable = false;
 	}
@@ -75,8 +75,18 @@ async function findIndexRoot(cwd: string): Promise<string | null> {
 // Lead the agent to codegraph_explore BEFORE grep/read whenever the project is
 // indexed. Injected into the system prompt every turn (before_agent_start):
 // persistent presence survives compaction, unlike a one-shot session message.
-const INDEX_HINT = `# CodeGraph — indexed (root: $ROOT)
-Call \`codegraph_explore\` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text. Returned source is verbatim, safe to edit.`;
+const INDEX_HINT_CALL =
+	"Call `codegraph_explore` FIRST for code investigation (symbols, callers, signal flows), before grep/read; grep after only for literal text.";
+const INDEX_HINT_SAFE = `${INDEX_HINT_CALL} Returned source is verbatim, safe to edit.`;
+const INDEX_HINT_PENDING = `${INDEX_HINT_CALL} Index sync is still running: returned source may lag files on disk; verify with read/grep before editing.`;
+const INDEX_HINT_FAILED = `${INDEX_HINT_CALL} Index sync failed: returned source may lag files on disk; verify with read/grep before editing.`;
+
+function indexedHint(root: string, sync: "pending" | "ok" | "failed" | null): string {
+	const header = `# CodeGraph — indexed (root: ${root})\n`;
+	if (sync === "pending") return header + INDEX_HINT_PENDING;
+	if (sync === "failed") return header + INDEX_HINT_FAILED;
+	return header + INDEX_HINT_SAFE;
+}
 
 const UNINDEXED_HINT = `# CodeGraph — not indexed: \`codegraph_explore\` errors until this project has an index; do not call it now. Run \`/codegraph-init\` to build the index, then call \`codegraph_explore\` before grep/read.`;
 
@@ -229,17 +239,15 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 	// Timestamp of the last background sync — shared by session_start and the
 	// per-turn auto-sync so both throttle together.
 	let lastAutoSyncAt = 0;
-	const autoSyncInFlight = new Set<string>();
+	const syncStatus = new Map<string, "pending" | "ok" | "failed">();
 
 	const languageStatusCache = new Map<string, { signature: string; hasGdscript: boolean }>();
 	const languageStatusInflight = new Map<
 		string,
-		{ signature: string; generation: number; promise: Promise<boolean | null> }
+		{ signature: string; promise: Promise<boolean> }
 	>();
-	let languageCacheGeneration = 0;
 
 	function invalidateLanguageCache(root?: string) {
-		languageCacheGeneration++;
 		if (root) {
 			const key = path.resolve(root);
 			languageStatusCache.delete(key);
@@ -271,39 +279,33 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 		languageStatusCache.delete(key);
 		const inflight = languageStatusInflight.get(key);
 		if (inflight?.signature === signature) {
-			return (await inflight.promise) ?? false;
+			return await inflight.promise;
 		}
 		if (!(await ensureCli(pi))) return false;
-		const generation = languageCacheGeneration;
 		const entry = {
 			signature,
-			generation,
-			promise: Promise.resolve(null as boolean | null),
+			promise: Promise.resolve(false),
 		};
-		entry.promise = (async (): Promise<boolean | null> => {
+		entry.promise = (async (): Promise<boolean> => {
 			try {
 				const result = await execCg(pi, ["status", key, "-j"], { timeout: 30_000 });
-				if (result.code !== 0) return null;
+				if (result.code !== 0) return false;
 				const status = JSON.parse(result.stdout);
-				if (!Array.isArray(status?.languages)) return null;
+				if (!Array.isArray(status?.languages)) return false;
 				return status.languages.some(
 					(language: unknown) => typeof language === "string" && language.toLowerCase() === "gdscript",
 				);
 			} catch {
-				return null;
+				return false;
 			}
 		})();
 		languageStatusInflight.set(key, entry);
 		try {
 			const detected = await entry.promise;
-			if (
-				detected !== null &&
-				generation === languageCacheGeneration &&
-				languageStatusInflight.get(key) === entry
-			) {
+			if (languageStatusInflight.get(key) === entry) {
 				languageStatusCache.set(key, { signature, hasGdscript: detected });
 			}
-			return detected ?? false;
+			return detected;
 		} finally {
 			if (languageStatusInflight.get(key) === entry) languageStatusInflight.delete(key);
 		}
@@ -311,16 +313,32 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 
 	function scheduleSync(pi: ExtensionAPI, root: string) {
 		const key = path.resolve(root);
-		if (autoSyncInFlight.has(key)) return;
-		autoSyncInFlight.add(key);
+		if (syncStatus.get(key) === "pending") return;
+		syncStatus.set(key, "pending");
 		lastAutoSyncAt = Date.now();
 		// Incremental sync; near-zero cost when nothing changed.
 		void execCg(pi, ["sync", "-q", root], { timeout: 300_000 })
 			.then(
-				() => invalidateLanguageCache(root),
-				() => invalidateLanguageCache(root),
+				(result) => {
+					syncStatus.set(key, result.code === 0 && !result.killed ? "ok" : "failed");
+				},
+				() => {
+					syncStatus.set(key, "failed");
+				},
 			)
-			.finally(() => autoSyncInFlight.delete(key));
+			.finally(() => invalidateLanguageCache(root));
+	}
+
+	function staleSyncNote(root: string | null): string | null {
+		if (!root) return null;
+		const status = syncStatus.get(path.resolve(root));
+		if (status === "pending") {
+			return "[CodeGraph index sync is still running: returned source may lag files on disk; verify before editing.]";
+		}
+		if (status === "failed") {
+			return "[CodeGraph index sync failed: returned source may lag files on disk; verify before editing.]";
+		}
+		return null;
 	}
 	// ── codegraph_explore tool ─────────────────────────────────────────────
 	pi.registerTool({
@@ -348,6 +366,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			sessionStats.calls++;
 			// Query from the index root so the tool works from any subdirectory.
 			const cwd = params.path ?? (await findIndexRoot(ctx.cwd)) ?? ctx.cwd;
+			const note = staleSyncNote(await findIndexRoot(cwd));
 			const maxFiles =
 				typeof params.maxFiles === "number" && params.maxFiles > 0
 					? Math.min(20, Math.max(1, params.maxFiles))
@@ -370,11 +389,11 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			const out = result.stdout.trim();
 			if (out) sessionStats.hits++;
 			else sessionStats.empty++;
-			return textResult(
-				out
-					? capOutput(out)
-					: "codegraph explore returned no results. Retry with different query terms (symbol names work best); if it stays empty, fall back to grep.",
-			);
+			if (!out) {
+				const empty = "codegraph explore returned no results. Retry with different query terms (symbol names work best); if it stays empty, fall back to grep.";
+				return textResult(note ? `${note}\n\n${empty}` : empty);
+			}
+			return textResult(capOutput(note ? `${note}\n\n${out}` : out));
 		},
 		// oh-my-pi defaults extension tools to loadMode "discoverable": the
 		// schema stays off every request, reachable only via tool search or
@@ -397,7 +416,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Indexing ${target} — can take minutes on a large repo…`, "info");
 			}
 			const result = await execCg(pi, ["init", target], { timeout: 1_800_000 });
-			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
+			const root = (await findIndexRoot(path.resolve(target))) ?? path.resolve(target);
+			syncStatus.set(path.resolve(root), result.code === 0 && !result.killed ? "ok" : "failed");
+			invalidateLanguageCache(root);
 			const out = outputOf(result);
 			const success = result.code === 0;
 			if (ctx.hasUI) {
@@ -426,7 +447,9 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Syncing CodeGraph for ${target}…`, "info");
 			}
 			const result = await execCg(pi, ["sync", target], { timeout: 300_000 });
-			invalidateLanguageCache((await findIndexRoot(path.resolve(target))) ?? path.resolve(target));
+			const root = (await findIndexRoot(path.resolve(target))) ?? path.resolve(target);
+			syncStatus.set(path.resolve(root), result.code === 0 && !result.killed ? "ok" : "failed");
+			invalidateLanguageCache(root);
 			const out = outputOf(result);
 			if (ctx.hasUI) {
 				ctx.ui.notify(out, result.code === 0 ? "info" : "warning");
@@ -564,7 +587,7 @@ export default function codegraphExtension(pi: ExtensionAPI) {
 			scheduleSync(pi, root);
 		}
 		const hint = root
-			? INDEX_HINT.replace("$ROOT", root) +
+			? indexedHint(root, syncStatus.get(path.resolve(root)) ?? null) +
 				((await indexHasGdscript(pi, root)) ? `\n${GDSCRIPT_CAVEAT}` : "")
 			: UNINDEXED_HINT;
 		const kept = event.systemPrompt

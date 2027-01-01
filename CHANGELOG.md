@@ -11,6 +11,17 @@ All notable changes to `@izhimu/pi-codegraph` will be documented in this file.
   GDScript. Detection reads `codegraph status -j` language data; failures
   keep the generic hint.
 
+### Fixed
+- **CLI availability probe**: a failed `codegraph version` probe no longer
+  disables the CLI for the rest of the process; later explicit calls retry
+  until a probe succeeds, and a successful probe stays cached.
+- **Auto-sync result tracking**: background sync exit codes are checked per
+  index root. While a sync is pending or failed, the indexed hint and
+  `codegraph_explore` output no longer claim returned source is safe to edit.
+- **GDScript language probe failures**: failed `codegraph status -j` probes
+  are cached per index root instead of blocking every turn; changes to the
+  index signature and init/sync invalidate the cache and retry.
+
 ## [0.6.0] - 2026-12-04
 
 ### Changed
